@@ -45,14 +45,13 @@ function directionalInput(managed: boolean, outgoing: boolean, unresolved: boole
     outgoing ? z.literal("outgoing") : z.literal("unresolved");
   const directional = input.partial({ scope: true, target: true })
     .extend({ direction: direction.optional(), ...(outgoing && { source: source.optional() }) });
-  const forbidden = (...keys: string[]) => ({ not: { anyOf: keys.map(key => ({ required: [key] })) } });
-  const branches = [
-    { required: ["scope", "target"], ...forbidden("direction", "source") },
-    ...(outgoing ? [{ required: ["direction", "source"], properties: { direction: { const: "outgoing" } },
-      ...forbidden("scope", "target", "resolutionScope", "maxEntries", "maxFiles", "maxTotalBytes") }] : []),
-    ...(unresolved ? [{ required: ["direction", "scope"], properties: { direction: { const: "unresolved" } },
-      ...forbidden("target", "source") }] : []),
-  ];
+  // Some connectors drop fields absent from the selected oneOf branch before
+  // validating it. Advertise each complete public input from its runtime schema.
+  const branches = [input, ...(outgoing ? [outgoingInput] : []), ...(unresolved ? [unresolvedInput] : [])]
+    .map(branch => {
+      const { $schema, ...definition } = z.toJSONSchema(branch, { io: "input" });
+      return definition;
+    });
   const schema = managed ? directional.extend({ includeVersion: z.boolean().optional() }) : directional;
   return schema.superRefine((args, context) => {
     const { includeVersion: _includeVersion, ...query } = args as Record<string, unknown>;

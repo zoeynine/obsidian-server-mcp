@@ -90,6 +90,9 @@
 
 ### Fixed
 
+- Each `reference_query` input branch declares all of its supported fields so
+  connectors that filter arguments by branch retain `source`, `scope` and
+  optional resolution and budget settings.
 - When invalid frontmatter or unsupported YAML stops a scan, `search_query`,
   `search_query_text` and `tag_list` now include the first affected
   note's filename in `error.details.filename`. The existing error codes

@@ -26,7 +26,23 @@ test("stock stdio executes the new reference tool against a disposable Vault", a
   await client.connect(transport);
   const tools = (await client.listTools()).tools;
   assert.equal(tools.length, 15);
-  assert.match(JSON.stringify(tools.find(entry => entry.name === tool)!.inputSchema.properties?.["direction"]), /unresolved/u);
+  const schema = tools.find(entry => entry.name === tool)!.inputSchema;
+  assert.match(JSON.stringify(schema.properties?.["direction"]), /unresolved/u);
+  // A connector can filter the request to the properties in its chosen branch.
+  const branches = schema["oneOf"] as { properties: Record<string, { const?: string }>;
+    required: string[]; additionalProperties: boolean }[];
+  const perNote = { maxFileBytes: 4096, maxResults: 10, maxOutputBytes: 4096 };
+  const scan = { ...perNote, maxEntries: 100, maxFiles: 50, maxTotalBytes: 8192, resolutionScope: args.scope };
+  for (const request of [
+    { ...args, ...scan },
+    { direction: "outgoing", source: { path: "Note.md" }, ...perNote },
+    { direction: "unresolved", scope: args.scope, ...scan },
+  ]) {
+    const branch = branches.find(b => b.properties["direction"]?.const === ("direction" in request ? request.direction : undefined))!;
+    assert.deepEqual(Object.keys(branch.properties).sort(), Object.keys(request).sort());
+    assert.equal(branch.additionalProperties, false);
+    for (const key of branch.required) assert.ok(Object.hasOwn(branch.properties, key), key);
+  }
   const response = await client.callTool({ name: tool, arguments: args });
   assert.notEqual(response.isError, true);
   assert.equal((response.structuredContent as unknown as ReferenceQueryResult).matches[0]!.raw, "[[#Title]]");
