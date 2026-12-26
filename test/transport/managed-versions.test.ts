@@ -341,6 +341,31 @@ for (const profile of profiles) {
     assert.equal(await readFile(file, "utf8"), source);
   });
 
+  test("managed " + profile + " preserves search reports while stripping only entry version metadata", async t => {
+    const f = await fixture(t), endpoint = await f.open(profile);
+    const note = "note.md", damaged = "格式问题.md";
+    const source = "---\nselection: {version: stored-version, versionGuard: stored-guard, label: selected}\n---\nordinary body\n";
+    const damagedSource = "---\nprivateField: [broken\n---\nprivate-body-secret\n";
+    await writeFile(path.join(f.vault, note), source);
+    await writeFile(path.join(f.vault, damaged), damagedSource);
+    const query = { var: "frontmatter.selection" };
+    assert.equal(readToolError(await endpoint.client.callTool({ name: searchName(profile), arguments: { query } })).code,
+      "vault_semantic.invalid_frontmatter");
+    const report = { complete: false, evaluated: 1, skipped: 1,
+      details: [{ filename: damaged, reason: "invalid_frontmatter" }], detailsTruncated: false };
+    const result = { version: "stored-version", versionGuard: "stored-guard", label: "selected" };
+    const args = { query, invalidDocuments: "report" };
+    assert.deepEqual(await call(endpoint, searchName(profile), args), { results: [{ filename: note, result }], report });
+    const version = computeContentVersion(source);
+    const withVersion = await call(endpoint, searchName(profile), { ...args, includeVersion: true });
+    assert.deepEqual(withVersion, { results: [{ filename: note, result, version, versionGuard: getVersionGuard(version) }], report });
+    for (const secret of [f.vault, "privateField", "private-body-secret"]) assert.equal(JSON.stringify(withVersion).includes(secret), false, secret);
+    conflict(await endpoint.client.callTool({ name: "vault_write", arguments: { path: note, content: "unreviewed replacement" } }),
+      "vault_mutation.if_match_required");
+    assert.equal(await readFile(path.join(f.vault, note), "utf8"), source);
+    assert.equal(await readFile(path.join(f.vault, damaged), "utf8"), damagedSource);
+  });
+
   test("managed " + profile + " hides excluded previews for whole-Vault searches and restores them in a named room", async t => {
     const f = await fixture(t), endpoint = await f.open(profile);
     const notes: Record<string, string[]> = {

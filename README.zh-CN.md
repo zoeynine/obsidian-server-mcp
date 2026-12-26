@@ -46,6 +46,17 @@ Text 搜索仍返回一个 JSON 文本块，解析一次即可取到原文。
 根目录都属于全库搜索。指定目录后照常显示。此设置只影响预览，文件名和表达式
 主动请求的 `result` 保持不变。
 
+遇到前言格式错误或不支持的 YAML，搜索和 `tag_list` 默认在第一篇出错的笔记处停止。
+`error.details.filename` 只给出含扩展名的文件名。不同目录可能有同名笔记，
+请把文件名告知用户，不要据此打开或修复笔记。
+
+仅搜索支持在 `query` 同级加 `"invalidDocuments":"report"`。这会整篇跳过上述两类笔记，
+照计扫描预算，并在 `results` 旁返回 `report`。有跳过时 `complete` 为 `false`。
+`evaluated` 包括已求值但未命中的笔记，`skipped` 是跳过总数。若前者为零而后者大于零，
+说明全部跳过，无法判断有无命中。`details` 按扫描顺序列出前 20 篇的文件名和原因，
+同名分计，超出时标记 `detailsTruncated: true`。报告与命中共用 4 MiB 输出预算。
+超限、读取、遍历或求值失败时，整次查询仍然报错。
+
 嵌入式宿主可通过实例选项 `toolProfile: "text"`，将读取、目录、文档结构和搜索
 四个工具替换为 `vault_read_text`、`vault_list_text`、
 `vault_get_document_map_text` 和 `search_query_text`。这些别名复用原工具的输入、

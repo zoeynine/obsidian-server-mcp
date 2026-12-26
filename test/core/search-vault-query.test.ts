@@ -12,8 +12,11 @@ import test, { type TestContext } from "node:test";
 
 import {
   InvalidVaultDocumentEncodingError,
+  InvalidVaultSearchQueryError,
   InvalidVaultSearchQueryOptionError,
+  MAX_SEARCH_QUERY_REPORT_DETAILS,
   VaultDocumentTooLargeError,
+  VaultSemanticError,
   VaultSearchQueryBudgetExceededError,
   VaultSearchQuerySourceUnavailableError,
   VaultSearchQueryTraversalChangedError,
@@ -23,6 +26,7 @@ import {
   readVaultDocument,
   searchVaultQuery,
   type SearchVaultQueryOptions,
+  type SearchVaultQueryReport,
 } from "../../src/core/index.js";
 import type { VaultMarkdownDocumentReader } from "../../src/core/traversal/scan-vault-markdown.js";
 import { getVersionGuard } from "../../src/core/version/content-version.js";
@@ -190,7 +194,7 @@ test("withheld lines never enter the worker response or its output budget", asyn
   assert.equal((await evaluator.evaluate(note)).preview?.moreLines, true);
 });
 
-test("search_query includes each version guard in its aggregate output budget", async (t) => {
+test("search_query includes each version guard and the optional search report in its aggregate output budget", async (t) => {
   const fixture = await createFixture(t);
   const names = ["A.md", "B.md", "C.md", "D.md"];
   const guardBytes = Buffer.byteLength(',"versionGuard":"0123456789abcdef"', "utf8");
@@ -202,6 +206,75 @@ test("search_query includes each version guard in its aggregate output budget", 
   await assert.rejects(runQuery(fixture, { var: "content" }), (error: unknown) =>
     error instanceof VaultSearchQueryBudgetExceededError &&
     error.budget === "maxOutputBytes" && error.observedAtLeast === BigInt(MAX_SEARCH_QUERY_OUTPUT_BYTES + 1));
+
+  // The invalid note comes after all matches. Charge its UTF-8 report field once.
+  const filename = "格式问题 🌱.MD";
+  await writeFile(path.join(fixture.vault, filename), "---\n");
+  const expected = { complete: false, evaluated: names.length, skipped: 1,
+    details: [{ filename, reason: "invalid_frontmatter" }], detailsTruncated: false };
+  const reportBytes = Buffer.byteLength(',"report":' + JSON.stringify(expected));
+  const reports: SearchVaultQueryReport[] = [];
+  const options = { onInvalidDocumentsReport: (report: SearchVaultQueryReport) => reports.push(report) };
+  const last = path.join(fixture.vault, names.at(-1)!);
+  await writeFile(last, content.slice(reportBytes));
+  assert.equal((await runQuery(fixture, { var: "content" }, options)).length, names.length);
+  assert.deepEqual(reports, [expected]);
+  await writeFile(last, content.slice(reportBytes - 1));
+  await assertBudget(runQuery(fixture, { var: "content" }, options), "maxOutputBytes",
+    MAX_SEARCH_QUERY_OUTPUT_BYTES, BigInt(MAX_SEARCH_QUERY_OUTPUT_BYTES + 1));
+  assert.equal(reports.length, 1);
+});
+
+test("report mode caps diagnostics, keeps scanning and respects whole-Vault preview exclusions", async t => {
+  const fixture = await createFixture(t);
+  const directory = path.join(fixture.vault, "Journal");
+  await mkdir(directory);
+  const details = Array.from({ length: MAX_SEARCH_QUERY_REPORT_DETAILS }, (_, index) => ({
+    filename: String(index).padStart(2, "0") + ".md", reason: "invalid_frontmatter",
+  }));
+  for (const { filename } of details) await writeFile(path.join(directory, filename), "---\nneedle");
+  await writeFile(path.join(directory, "valid.md"), "needle secret\nneedle\nneedle\nneedle");
+  const reports: SearchVaultQueryReport[] = [];
+  const options: SearchVaultQueryOptions = {
+    maxResults: 1, wholeVaultPreviewExclusions: ["Journal"],
+    onInvalidDocumentsReport: report => reports.push(report),
+  };
+  const query = { in: ["needle", { var: "content" }] };
+  for (const extra of [0, 1]) {
+    if (extra) await writeFile(path.join(directory, "extra.md"), "---\na: &x 1\n---\nneedle");
+    const rows = await runQuery(fixture, query, options);
+    assert.deepEqual(rows.map(row => row.filename), ["Journal/valid.md"]);
+    assert.equal(rows[0]?.result, true);
+    assert.equal(rows[0]?.matches, undefined);
+    assert.equal(rows[0]?.moreLines, undefined);
+    assert.deepEqual(reports[extra], { complete: false, evaluated: 1, skipped: details.length + extra,
+      details, detailsTruncated: extra === 1 });
+  }
+});
+
+test("report mode charges skipped notes to scan limits and withholds the report on any failure", async t => {
+  const fixture = await createFixture(t);
+  const bad = "---\n";
+  await writeFile(path.join(fixture.vault, "A.md"), bad);
+  await writeFile(path.join(fixture.vault, "B.md"), "b");
+  await writeFile(path.join(fixture.vault, "C.md"), "c");
+  const reports: SearchVaultQueryReport[] = [];
+  const options: SearchVaultQueryOptions = { onInvalidDocumentsReport: report => reports.push(report) };
+  const query = { var: "path" };
+  const scan = (limits: SearchVaultQueryOptions) => runQuery(fixture, query, { ...options, ...limits });
+  await assertBudget(scan({ maxFiles: 2 }), "maxFiles", 2, 3n);
+  await assertBudget(scan({ maxEntries: 2 }), "maxEntries", 2, 3n);
+  await assertBudget(scan({ maxTotalBytes: bad.length + 1 }), "maxTotalBytes", bad.length + 1, BigInt(bad.length + 2));
+  await assertBudget(scan({ maxResults: 1 }), "maxResults", 1, 2n);
+  await assert.rejects(scan({ maxFileBytes: 3 }), VaultDocumentTooLargeError);
+  await assert.rejects(scan({ scope: { directory: "missing", recursive: true } }), VaultSearchQueryTraversalChangedError);
+  await assert.rejects(runQuery(fixture, { regexp: ["[", { var: "content" }] }, options),
+    error => error instanceof InvalidVaultSearchQueryError && error.reason === "evaluation_failed");
+  await writeFile(path.join(fixture.vault, "C.md"), Buffer.from([0xff]));
+  await assert.rejects(scan({}), InvalidVaultDocumentEncodingError);
+  await writeFile(path.join(fixture.vault, "C.md"), "---\nvalue: .inf\n---\n");
+  await assert.rejects(scan({}), error => error instanceof VaultSemanticError && error.code === "invalid_json");
+  assert.deepEqual(reports, []);
 });
 
 test("search_query scope prunes traversal and read budgets while path predicates do not", async (t) => {
@@ -325,7 +398,7 @@ test("search_query maps an unexpected reader failure to a typed source error", a
 
 async function assertBudget(
   promise: Promise<unknown>,
-  budget: "maxEntries" | "maxFiles" | "maxResults" | "maxTotalBytes",
+  budget: "maxEntries" | "maxFiles" | "maxResults" | "maxTotalBytes" | "maxOutputBytes",
   limit: number,
   observedAtLeast: bigint,
 ): Promise<void> {

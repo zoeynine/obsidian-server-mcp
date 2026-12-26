@@ -145,7 +145,7 @@ filesystem paths or stacks.
 | `vault_read` | Read by path or follow a Wikilink to a Markdown note, heading or block. Only a complete read records the exact-byte version |
 | `vault_read_binary` | Image preview, signed download link or explicit bytes for non-PDF attachments; PDF is unsupported; see `obsidian_help` topic `binary` |
 | `vault_get_document_map` | Nested heading addresses, block IDs and frontmatter keys, including duplicate disambiguators |
-| `search_query` | JsonLogic over note text, paths and properties, retaining truthy values in `{results}` within scan/result limits |
+| `search_query` | JsonLogic over note text, paths and properties, retaining truthy values in `{results}` with an optional invalid-document report |
 | `reference_query` | Extract one note's outgoing links, or find incoming references to a file/heading/block within explicit scopes |
 | `tag_list` | Direct tags and nested parents with per-file counts |
 | `vault_write` | Create a file or replace an existing file after a complete read |
@@ -178,9 +178,19 @@ An embedding host can omit automatic excerpts for selected files and
 folders on whole-Vault searches. Searching a named directory still shows
 matching lines. This display preference leaves explicit query values intact.
 
-Operational note: under the current server parser semantics, malformed or
-unsupported frontmatter in a single note can make whole-Vault `search_query`
-and `tag_list` fail explicitly.
+By default, `search_query` and `tag_list` stop at the first note with malformed
+or unsupported frontmatter and return no partial results in both profiles.
+`vault_semantic.invalid_frontmatter` and `vault_semantic.unsupported_yaml`
+give only the filename with its extension in `error.details.filename`.
+Different folders can contain the same filename. Report it to the user
+without opening or repairing the note.
+
+For either search tool, explicitly set `invalidDocuments: "report"` to skip
+whole notes with those two frontmatter errors and return `results` with a
+`report`. The report states completeness, evaluated and skipped note counts,
+and the first 20 skipped filenames with reasons. Skipped notes still count
+toward scan budgets. Reading, traversal, evaluation and budget failures still
+fail the whole query. `tag_list` keeps its default failure behavior.
 
 ### Link-aware hosts
 
@@ -377,6 +387,15 @@ Use `scope` to choose the scan before adding predicates. A path/glob predicate
 filters matches without reducing scan work; `maxTotalBytes` counts scanned
 bytes, not response size. Scan and result overflow fail without partial success;
 the fixed output cap reports `search_query.budget_exceeded`.
+
+The default stops on malformed or unsupported frontmatter. Explicit
+`invalidDocuments: "report"` skips only those notes and adds a report, including
+when no notes were skipped. Check `report.complete`, `evaluated` and `skipped`
+before interpreting an empty `results` list. It describes only evaluated notes,
+and `evaluated: 0` with `skipped > 0` means every scanned note was skipped.
+The first 20 skipped basenames and reasons appear in `report.details`, with
+`detailsTruncated` when more were skipped. The report shares the 4 MiB output
+budget with matches.
 
 Ask for tool topic `search_query` for fields, operators, limits and runnable
 content/frontmatter/compound examples. Guide `tags` explains aggregation;

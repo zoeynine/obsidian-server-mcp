@@ -8,7 +8,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import {
   VaultMutationStore, VaultPathSandbox, computeContentVersion, getVaultDocumentMap,
   listVaultFiles, listVaultTags, queryReferences, readVaultBinary, readVaultDocument,
-  readVaultNote, searchVaultQuery, type ReadVaultDocumentOptions,
+  readVaultNote, searchVaultQuery, type ReadVaultDocumentOptions, type SearchVaultQueryReport,
 } from "../../src/core/index.js";
 import { VaultDocumentTooLargeError } from "../../src/core/file/read-vault-document.js";
 import { getVersionGuard } from "../../src/core/version/content-version.js";
@@ -85,7 +85,8 @@ async function fixture(t: TestContext) {
   }
   const standard = await openServer();
   const compatibility = await openServer({ toolProfile: "text" });
-  return { root, vault, standard, compatibility, mutations: dependencies.mutations!, openServer };
+  const searchProfiles = [[standard, "search_query"], [compatibility, "search_query_text"]] as const;
+  return { root, vault, standard, compatibility, searchProfiles, mutations: dependencies.mutations!, openServer };
 }
 
 function textPayload(result: ToolResult): unknown {
@@ -455,6 +456,159 @@ test("text search preserves literal source lines, newline positions and source v
   }
 });
 
+test("search report profiles skip whole invalid notes and expose only bounded filename diagnostics", async t => {
+  const f = await fixture(t);
+  const reportDirectory = "搜索报告 🌱";
+  const duplicate = "同名 🌫️.md";
+  const matched = `${reportDirectory}/matched.md`;
+  const matchedSource = "# Result\r\nneedle public result\r\n";
+  const originals = [
+    [`${reportDirectory}/private-one/${duplicate}`, "---\nprivateField: yaml-secret: invalid\n---\nneedle private-body-secret\n"],
+    [`${reportDirectory}/private-two/${duplicate}`, "---\nprivateField: yaml-secret\nneedle private-body-secret\n"],
+    [`${reportDirectory}/private-three/锚点.md`, "---\nprivateField: &private-anchor yaml-secret\n---\nneedle private-body-secret\n"],
+    [matched, matchedSource],
+    [`${reportDirectory}/missed.md`, "# No match\nordinary body\n"],
+  ] as const;
+  for (const [filename, content] of originals) {
+    await mkdir(path.dirname(path.join(f.vault, filename)), { recursive: true });
+    await writeFile(path.join(f.vault, filename), content, "utf8");
+  }
+  const version = computeContentVersion(matchedSource);
+  const expected = {
+    results: [{ filename: matched, result: true, version, versionGuard: getVersionGuard(version),
+      matches: [{ line: 2, text: "needle public result" }] }],
+    report: { complete: false, evaluated: 2, skipped: 3, details: [
+      { filename: duplicate, reason: "invalid_frontmatter" },
+      { filename: "锚点.md", reason: "unsupported_yaml" },
+      { filename: duplicate, reason: "invalid_frontmatter" },
+    ], detailsTruncated: false },
+  };
+  const args = { query: { in: ["needle", { var: "content" }] },
+    scope: { directory: reportDirectory, recursive: true }, invalidDocuments: "report" };
+  for (const [endpoint, name] of f.searchProfiles) {
+    const result = await endpoint.client.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    const actual = name === "search_query" ? result.structuredContent : textPayload(result);
+    assert.deepEqual(actual, expected);
+    if (name === "search_query") assert.deepEqual(result.content, []);
+    const serialized = JSON.stringify(result);
+    for (const secret of ["private-one", "private-two", "private-three", "privateField", "yaml-secret",
+      "private-anchor", "private-body-secret"]) assert.equal(serialized.includes(secret), false, secret);
+    assertSafeResult(result, f.root);
+  }
+  for (const [filename, content] of originals) assert.equal(await readFile(path.join(f.vault, filename), "utf8"), content);
+});
+
+test("search report profiles distinguish no matches, unevaluated notes and empty scopes", async t => {
+  const f = await fixture(t);
+  const reportDirectory = "report-cases";
+  for (const child of ["invalid", "clean", "empty"]) await mkdir(path.join(f.vault, reportDirectory, child), { recursive: true });
+  await writeFile(path.join(f.vault, reportDirectory, "invalid", "damaged.md"), "---\nsecret: [broken\n---\nneedle\n");
+  await writeFile(path.join(f.vault, reportDirectory, "clean", "valid.md"), "ordinary body\n");
+  for (const [scope, expected] of [
+    [reportDirectory, { complete: false, evaluated: 1, skipped: 1,
+      details: [{ filename: "damaged.md", reason: "invalid_frontmatter" }], detailsTruncated: false }],
+    [`${reportDirectory}/invalid`, { complete: false, evaluated: 0, skipped: 1,
+      details: [{ filename: "damaged.md", reason: "invalid_frontmatter" }], detailsTruncated: false }],
+    [`${reportDirectory}/clean`, { complete: true, evaluated: 1, skipped: 0, details: [], detailsTruncated: false }],
+    [`${reportDirectory}/empty`, { complete: true, evaluated: 0, skipped: 0, details: [], detailsTruncated: false }],
+  ] as const) {
+    const args = { query: { in: ["needle", { var: "content" }] },
+      scope: { directory: scope, recursive: true }, invalidDocuments: "report" };
+    for (const [endpoint, name] of f.searchProfiles) {
+      const result = await endpoint.client.callTool({ name, arguments: args });
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.deepEqual(name === "search_query" ? result.structuredContent : textPayload(result), { results: [], report: expected });
+    }
+  }
+  for (const [endpoint, name] of f.searchProfiles) {
+    const result = await endpoint.client.callTool({ name, arguments: {
+      query: { in: ["needle", { var: "content" }] }, scope: { directory: `${reportDirectory}/clean`, recursive: true },
+    } });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    assert.deepEqual(name === "search_query" ? result.structuredContent : textPayload(result), { results: [] });
+  }
+});
+
+test("search report inputs are optional and strict while tag_list retains its input contract", async t => {
+  const f = await fixture(t);
+  for (const [endpoint, name] of f.searchProfiles) {
+    const tools = (await endpoint.client.listTools()).tools;
+    const search = tools.find(tool => tool.name === name)!;
+    const option = search.inputSchema.properties?.["invalidDocuments"] as Record<string, unknown>;
+    assert.ok(option);
+    assert.equal(option["type"], "string");
+    assert.ok(option["const"] === "report" || JSON.stringify(option["enum"]) === '["report"]');
+    assert.equal(search.inputSchema.required?.includes("invalidDocuments"), false);
+    assert.equal(tools.find(tool => tool.name === "tag_list")?.inputSchema.properties?.["invalidDocuments"], undefined);
+    for (const invalidDocuments of ["skip", "error", "REPORT", true, null, { mode: "report" }]) {
+      const result = await endpoint.client.callTool({ name, arguments: { query: { var: "path" }, invalidDocuments } });
+      assert.equal(result.isError, true);
+      assert.match(JSON.stringify(result.content), /Input validation error/u);
+      assert.equal(Object.hasOwn(result, "structuredContent"), false);
+      assertSafeResult(result, f.root);
+    }
+    const tags = await endpoint.client.callTool({ name: "tag_list", arguments: { invalidDocuments: "report" } });
+    assert.equal(tags.isError, true);
+    assert.match(JSON.stringify(tags.content), /Input validation error/u);
+    assert.equal(Object.hasOwn(tags, "structuredContent"), false);
+  }
+});
+
+test("search report profiles withhold skipped names and prior matches on fatal errors", async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.vault, "A-secret.md"), "---\nnot closed");
+  await writeFile(path.join(f.vault, "B.md"), "first match");
+  await writeFile(path.join(f.vault, "C.md"), "second match");
+  const query = { var: "content" };
+  for (const [args, code] of [
+    [{ query, maxResults: 1 }, "search_query.budget_exceeded"],
+    [{ query: { regexp: ["[", { var: "content" }] } }, "search_query.invalid_query"],
+    [{ query, scope: { directory: "missing", recursive: true } }, "search_query.traversal_changed"],
+  ] as const) {
+    for (const [endpoint, name] of f.searchProfiles) {
+      const result = await endpoint.client.callTool({ name, arguments: { ...args, invalidDocuments: "report" } });
+      const payload = readToolErrorPayload(result);
+      assert.equal(payload.error.code, code);
+      assert.deepEqual(Object.keys(payload), ["error"]);
+      assert.doesNotMatch(JSON.stringify(payload), /A-secret|first match|second match/u);
+    }
+  }
+});
+
+test("search report profiles reject missing, inconsistent or unsafe host diagnostics", async t => {
+  const f = await fixture(t);
+  const detail = { filename: "note.md", reason: "invalid_frontmatter" };
+  const base = { complete: false, evaluated: 0, skipped: 1, details: [detail], detailsTruncated: false };
+  let response: unknown;
+  const overrides: Partial<VaultMcpServerDependencies> = {
+    searchQuery: async (_query, options) => {
+      if (response !== undefined) options?.onInvalidDocumentsReport?.(response as SearchVaultQueryReport);
+      return [];
+    },
+  };
+  const query = { var: "path" };
+  for (const toolProfile of ["standard", "text"] as const) {
+    const endpoint = await f.openServer({ toolProfile }, overrides);
+    const name = toolProfile === "standard" ? "search_query" : "search_query_text";
+    const original = await endpoint.client.callTool({ name, arguments: { query } });
+    assert.deepEqual(toolProfile === "standard" ? original.structuredContent : textPayload(original), { results: [] });
+    for (response of [
+      undefined, { ...base, complete: true }, { ...base, detailsTruncated: true }, { ...base, details: [] },
+      { ...base, evaluated: 5000 }, { ...base, directory: "private" },
+      { ...base, details: [{ ...detail, filename: "Journal/note.md" }] },
+      { ...base, details: [{ ...detail, filename: "Journal\\note.md" }] },
+      { ...base, details: [{ ...detail, reason: "invalid_json" }] },
+      { ...base, details: [{ ...detail, body: "private" }] },
+    ]) {
+      const result = await endpoint.client.callTool({ name, arguments: { query, invalidDocuments: "report" } });
+      assert.deepEqual(readToolErrorPayload(result), {
+        error: { code: "search_query.internal_error", message: "search_query failed unexpectedly" },
+      });
+    }
+  }
+});
+
 test("text-profile help, tags and references return compact JSON with the standard data contract", async t => {
   const f = await fixture(t);
   const rawReference = `[[${notePath}|中文引用]]`;
@@ -621,24 +775,33 @@ test("text navigation preserves real path, budget and business errors", async t 
   }
 });
 
-test("search profiles report only filenames for malformed and unsupported frontmatter", async t => {
-  for (const [frontmatter, code] of [
-    ["privateField: yaml-secret: invalid", "vault_semantic.invalid_frontmatter"],
-    ["privateField: &private-anchor yaml-secret", "vault_semantic.unsupported_yaml"],
+test("search and tag profiles report only the first filename for invalid frontmatter", async t => {
+  for (const [scenario, frontmatter, code] of [
+    ["malformed YAML", "---\r\nprivateField: yaml-secret: invalid\r\n---\r\n", "vault_semantic.invalid_frontmatter"],
+    ["unclosed delimiter", "---\r\nprivateField: yaml-secret\r\n", "vault_semantic.invalid_frontmatter"],
+    ["unsupported YAML", "---\r\nprivateField: &private-anchor yaml-secret\r\n---\r\n", "vault_semantic.unsupported_yaml"],
   ] as const) {
-    await t.test(code, async child => {
+    await t.test(scenario, async child => {
       const f = await fixture(child);
       const filename = "格式问题 🌱.md";
       const nestedDirectory = "隐私子目录";
       const damagedPath = path.join(f.vault, directory, nestedDirectory, filename);
-      const damagedBytes = Buffer.from(`---\r\n${frontmatter}\r\n---\r\nprivate-body-secret\r\n`, "utf8");
+      const laterFilename = "稍后异常.md";
+      const damagedBytes = Buffer.from(`${frontmatter}private-body-secret\r\n`, "utf8");
+      const originals = [
+        [path.join(f.vault, notePath), Buffer.from(source, "utf8")],
+        [path.join(f.vault, directory, filename), Buffer.from("duplicate-body-secret #partial-tag-secret\r\n", "utf8")],
+        [damagedPath, damagedBytes],
+        [path.join(f.vault, directory, nestedDirectory, laterFilename), damagedBytes],
+      ] as const;
       await mkdir(path.dirname(damagedPath), { recursive: true });
-      await writeFile(damagedPath, damagedBytes);
-      const args = { query: { if: [
+      for (const [absolutePath, bytes] of originals.slice(1)) await writeFile(absolutePath, bytes);
+      const searchArgs = { query: { if: [
         { "==": [{ var: "path" }, notePath] }, "partial-result-secret", false,
       ] } };
-      for (const [endpoint, name] of [
-        [f.standard, "search_query"], [f.compatibility, "search_query_text"],
+      for (const [endpoint, name, args] of [
+        [f.standard, "search_query", searchArgs], [f.compatibility, "search_query_text", searchArgs],
+        [f.standard, "tag_list", {}], [f.compatibility, "tag_list", {}],
       ] as const) {
         const result = await endpoint.client.callTool({ name, arguments: args });
         const payload = readToolErrorPayload(result);
@@ -650,13 +813,12 @@ test("search profiles report only filenames for malformed and unsupported frontm
         assert.match(payload.error.message, /do not read or repair the note/iu);
         const serialized = JSON.stringify(result);
         for (const secret of [
-          directory, nestedDirectory, notePath, "privateField", "yaml-secret",
-          "private-anchor", "private-body-secret", "partial-result-secret",
+          directory, nestedDirectory, notePath, laterFilename, "privateField", "yaml-secret",
+          "private-anchor", "private-body-secret", "partial-result-secret", "partial-tag-secret", "duplicate-body-secret",
         ]) assert.equal(serialized.includes(secret), false, secret);
         assertSafeResult(result, f.root);
-        assert.deepEqual(await readFile(damagedPath), damagedBytes);
+        for (const [absolutePath, bytes] of originals) assert.deepEqual(await readFile(absolutePath), bytes);
       }
-      assert.deepEqual(await readFile(path.join(f.vault, notePath)), Buffer.from(source, "utf8"));
     });
   }
 });

@@ -258,7 +258,7 @@ does not establish a backlink or resolve another spelling of that link.
 
 `query` is a JSON object. An operator expression has exactly one key;
 multi-key objects are literal data. For example, `{"a":1,"b":2}` returns that
-truthy object for every scanned note instead of applying two conditions.
+truthy object for every evaluated note.
 Combine conditions with `and` or `or`.
 
 Use JsonLogic `var` with these fields:
@@ -297,7 +297,8 @@ Optional budget inputs normally can be omitted:
 Counts are positive integers; the two byte inputs also accept zero.
 `maxTotalBytes` counts scanned source bytes. The fixed 4 MiB budget covers
 individual values and aggregate results, including JSON-escaped excerpts
-and conservative per-file overhead. Transport framing is separate.
+and conservative per-file overhead, together with any invalid-document report.
+Transport framing is separate.
 `maxOutputBytes` is **not** an input.
 Queries also have input/structure and worker limits: 16 KiB serialized query,
 64 operator nodes, eight operator levels and 1,024 UTF-16 units per evaluated
@@ -330,13 +331,37 @@ its maximum. For `maxOutputBytes`, reduce returned values or matches. Correct
 invalid expressions using `search_query.invalid_query`'s reason. Reconcile
 traversal/source changes before a new call. There are no automatic retries.
 
-Malformed or unsupported frontmatter stops the scan even if the note would
-fail a query path condition. For `vault_semantic.invalid_frontmatter` and
+By default, malformed or unsupported frontmatter stops the scan even if the
+note would fail a query path condition. The successful shape remains
+`{results:[...]}`. For `vault_semantic.invalid_frontmatter` and
 `vault_semantic.unsupported_yaml`, `error.details.filename` gives only the
 first failing note's filename including its extension. The error omits
 directories, property values and body text. Report the filename to the user
 for identification only. Do not read or repair the note in response to this
 error. Different directories may contain notes with the same name.
+
+Explicit `invalidDocuments: "report"` skips a whole note only when its
+conversion fails with `invalid_frontmatter` or `unsupported_yaml`. Its file
+and bytes still count toward scan budgets. Successful output always includes
+both `results` and `report` in this mode, even when nothing was skipped.
+
+| Report field | Meaning |
+| --- | --- |
+| `complete` | True when every scanned Markdown note was evaluated, false when any was skipped |
+| `evaluated` | Number of notes successfully evaluated, including notes with no match |
+| `skipped` | Total number of notes skipped for the two allowed frontmatter errors |
+| `details` | First 20 skipped notes in scan order, each with only `filename` (basename including extension) and `reason` (`invalid_frontmatter` or `unsupported_yaml`) |
+| `detailsTruncated` | True when `skipped` exceeds the number of listed details |
+
+Identical basenames count separately and may appear repeatedly in `details`.
+The filenames are only for user identification. Empty `results` means no
+evaluated note matched. If `evaluated` is zero and `skipped` is positive,
+every scanned note was skipped and no note's query result is known. A
+successful empty scope reports `complete: true`, `evaluated: 0` and `skipped: 0`.
+Reading, traversal, query evaluation and budget failures still fail the whole
+invocation without results or a report. The report shares the 4 MiB output
+budget with results. This option is available in both search profiles and
+version modes. `tag_list` does not accept it.
 
 Find notes containing the case-sensitive literal `needle`:
 
@@ -351,11 +376,12 @@ Independently, find notes whose frontmatter has `foo: bar`:
 ```
 
 Independently, assuming `projects/` exists, scan it recursively for both
-conditions, with a 50-match cap that fails on overflow:
+conditions, skip and report invalid frontmatter, and fail on a 50-match overflow.
 
 ```json
 {
   "scope":{"directory":"projects","recursive":true},
+  "invalidDocuments":"report",
   "query":{"and":[
     {"in":["needle",{"var":"content"}]},
     {"===":[{"var":"frontmatter.foo"},"bar"]}
@@ -391,8 +417,14 @@ direct tags without adding parents.
 
 Tags come from string entries in the frontmatter `tags` list and conservative
 inline hashtag recognition, which can differ from Obsidian Desktop. Protected
-paths and symlinks are not traversed. Malformed or unsupported frontmatter in
-any scanned note fails explicitly.
+paths and symlinks are not traversed.
+
+Malformed or unsupported frontmatter stops the scan without returning partial
+counts. For `vault_semantic.invalid_frontmatter` and
+`vault_semantic.unsupported_yaml`, `error.details.filename` gives only the
+first failing note's filename including its extension. The error omits
+directories, property values and body text. Different folders can contain
+the same filename. Report it to the user without reading or repairing the note.
 
 `tag_list.budget_exceeded` returns no truncated list; inspect
 `error.details.budget` and deliberately raise that budget within its maximum

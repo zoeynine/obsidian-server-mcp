@@ -88,7 +88,7 @@ export {
 export { extractDocumentTags } from "./tag/extract-document-tags.js";
 
 export { readVaultNote, type ReadVaultNoteOptions, type VaultNoteReadResult } from "./document/read-vault-note.js";
-export { toNoteJson, VaultSemanticError, type NoteJson, type JsonValue } from "./document/note-json.js";
+export { toNoteJson, VaultSemanticError, type InvalidScanDocument, type NoteJson, type JsonValue } from "./document/note-json.js";
 export { prepareVaultPatch, type VaultPatchInstruction } from "./patch/prepare-vault-patch.js";
 export { prepareHeadingInsertion, type VaultHeadingInsertion, type HeadingInsertionPlace,
   type PreparedHeadingInsertion } from "./patch/prepare-heading-insertion.js";
@@ -137,6 +137,7 @@ export {
   MAX_SEARCH_QUERY_ENTRIES,
   MAX_SEARCH_QUERY_FILE_BYTES,
   MAX_SEARCH_QUERY_FILES,
+  MAX_SEARCH_QUERY_REPORT_DETAILS,
   MAX_SEARCH_QUERY_RESULTS,
   MAX_SEARCH_QUERY_SERIALIZED_BYTES,
   MAX_SEARCH_QUERY_STRING_LENGTH,
@@ -153,6 +154,7 @@ export {
   type SearchQueryBudgetName,
   type SearchQueryInvalidReason,
   type SearchQueryOptionName,
+  type SearchVaultQueryReport,
   type SearchVaultQueryResultEntry,
   type SearchVaultQueryOptions,
   type VaultSearchQueryErrorCode,

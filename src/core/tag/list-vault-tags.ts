@@ -12,7 +12,7 @@ import {
   type VaultMarkdownDocumentReader,
   type VaultMarkdownScanBudgetName,
 } from "../traversal/scan-vault-markdown.js";
-import { toNoteJson } from "../document/note-json.js";
+import { noteForScan } from "../document/note-json.js";
 
 export const DEFAULT_TAG_LIST_MAX_ENTRIES =
   DEFAULT_VAULT_MARKDOWN_SCAN_MAX_ENTRIES;
@@ -210,7 +210,7 @@ export async function listVaultTags(
     },
     (document) => {
       const tagsInFile = new Map<string, string>();
-      for (const explicitTag of toNoteJson(document).tags) {
+      for (const explicitTag of noteForScan(document).tags) {
         for (const effectiveTag of expandTagAndParents(explicitTag)) {
           const key = canonicalTagKey(effectiveTag);
           if (!tagsInFile.has(key)) tagsInFile.set(key, effectiveTag);

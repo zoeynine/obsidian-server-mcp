@@ -1,5 +1,3 @@
-import { posix } from "node:path";
-import type { VaultDocumentReadResult } from "../file/read-vault-document.js";
 import {
   parseVaultRelativePath,
   type VaultPathErrorCode,
@@ -18,8 +16,9 @@ import {
   scanVaultMarkdownDocuments,
   type VaultMarkdownDocumentReader,
   type VaultMarkdownScanBudgetName,
+  type VaultMarkdownScanStats,
 } from "../traversal/scan-vault-markdown.js";
-import { toNoteJson, VaultSemanticError, type JsonValue, type NoteJson } from "../document/note-json.js";
+import { noteForScan, type InvalidScanDocument, type JsonValue } from "../document/note-json.js";
 import { validateQuery, QueryEvaluator } from "./json-logic-query.js";
 import { MAX_SEARCH_QUERY_OUTPUT_BYTES } from "./query-limits.js";
 import type { ContentMatches } from "./content-matches.js";
@@ -43,6 +42,16 @@ export const MAX_SEARCH_QUERY_SERIALIZED_BYTES = 16 * 1024;
 export const MAX_SEARCH_QUERY_AST_NODES = 64;
 export const MAX_SEARCH_QUERY_DEPTH = 8;
 export const MAX_SEARCH_QUERY_STRING_LENGTH = 1_024;
+export const MAX_SEARCH_QUERY_REPORT_DETAILS = 20;
+
+export interface SearchVaultQueryReport {
+  readonly complete: boolean;
+  /** Includes evaluated non-matches. Skipped documents are never evaluated. */
+  readonly evaluated: number;
+  readonly skipped: number;
+  readonly details: readonly InvalidScanDocument[];
+  readonly detailsTruncated: boolean;
+}
 
 export interface SearchVaultQueryOptions {
   /** Scan only this directory; omission retains the recursive whole-Vault scan. */
@@ -50,6 +59,9 @@ export interface SearchVaultQueryOptions {
   /** Host-only paths whose automatic excerpts are omitted on recursive root scans.
    * Does not filter files or change the value requested by the expression. */
   readonly wholeVaultPreviewExclusions?: readonly string[];
+  /** Opt into skipping invalid frontmatter and unsupported YAML. Receive the
+   * report once after a successful scan, keeping the usual array return type. */
+  readonly onInvalidDocumentsReport?: (report: SearchVaultQueryReport) => void;
   /** Global count of all child filesystem entries observed during traversal. */
   readonly maxEntries?: number;
   /** Global count of regular `.md` files accepted for searching. */
@@ -247,12 +259,23 @@ export async function searchVaultQuery(
     ? (options.wholeVaultPreviewExclusions ?? []).map(path => parseVaultRelativePath(path).normalize("NFC").toLowerCase())
     : [];
   const results: SearchVaultQueryResultEntry[] = [];
-  let resultCount = 0;
+  const { onInvalidDocumentsReport } = options;
+  const details: InvalidScanDocument[] = [];
+  let skipped = 0;
   let resultBytes = 0;
+  function chargeOutput(bytes: number): void {
+    resultBytes += bytes;
+    if (resultBytes > MAX_SEARCH_QUERY_OUTPUT_BYTES) {
+      throw new VaultSearchQueryBudgetExceededError(
+        "maxOutputBytes", MAX_SEARCH_QUERY_OUTPUT_BYTES, BigInt(resultBytes),
+      );
+    }
+  }
+
+  let scan: VaultMarkdownScanStats;
   const evaluator = new QueryEvaluator(query);
   try {
-
-    await scanVaultMarkdownDocuments(
+    scan = await scanVaultMarkdownDocuments(
       sandbox,
       readDocument,
       resolvedOptions,
@@ -273,25 +296,24 @@ export async function searchVaultQuery(
           new VaultSearchQueryUnsafeEntryNameError(directory, entryName, reason),
       },
       async (document) => {
-        const note = noteForSearch(document);
+        const note = noteForScan(document, onInvalidDocumentsReport ? "report" : undefined);
+        if ("reason" in note) {
+          skipped++;
+          if (details.length < MAX_SEARCH_QUERY_REPORT_DETAILS) details.push(note);
+          return;
+        }
         const key = exclusions.length ? note.path.normalize("NFC").toLowerCase() : "";
         const includePreview = !exclusions.some(path => key === path || key.startsWith(path + "/"));
         const { result, bytes, preview } = await evaluator.evaluate(note, includePreview);
         if (result === null) return;
         const guardBytes = Buffer.byteLength(`,"versionGuard":${JSON.stringify(document.versionGuard)}`, "utf8");
-        resultBytes += bytes + Buffer.byteLength(document.path, "utf8") + 128 + guardBytes;
-        if (resultBytes > MAX_SEARCH_QUERY_OUTPUT_BYTES) {
-          throw new VaultSearchQueryBudgetExceededError(
-            "maxOutputBytes", MAX_SEARCH_QUERY_OUTPUT_BYTES, BigInt(resultBytes),
-          );
-        }
+        chargeOutput(bytes + Buffer.byteLength(document.path, "utf8") + 128 + guardBytes);
 
-        resultCount += 1;
-        if (resultCount > resolvedOptions.maxResults) {
+        if (results.length >= resolvedOptions.maxResults) {
           throw new VaultSearchQueryBudgetExceededError(
             "maxResults",
             resolvedOptions.maxResults,
-            BigInt(resultCount),
+            BigInt(results.length + 1),
           );
         }
 
@@ -307,26 +329,20 @@ export async function searchVaultQuery(
       },
       scope,
     );
-
-    return Object.freeze(results);
   } finally { await evaluator.close(); }
-}
 
-function noteForSearch(document: VaultDocumentReadResult): NoteJson {
-  try {
-    return toNoteJson(document);
-  } catch (error) {
-    if (!(error instanceof VaultSemanticError) ||
-        (error.code !== "invalid_frontmatter" && error.code !== "unsupported_yaml")) {
-      throw error;
-    }
-    // The scan can fail on a note outside the requested matches. Never echo parser input.
-    const reason = error.code === "invalid_frontmatter" ? "Invalid frontmatter" : "Unsupported YAML in frontmatter";
-    throw new VaultSemanticError(error.code,
-      `${reason}. Report the filename to the user for identification only. Do not read or repair the note.`,
-      { filename: posix.basename(document.path) },
-    );
+  if (onInvalidDocumentsReport) {
+    const report: SearchVaultQueryReport = Object.freeze({
+      complete: skipped === 0,
+      evaluated: scan.filesScanned - skipped,
+      skipped,
+      details: Object.freeze(details),
+      detailsTruncated: skipped > details.length,
+    });
+    chargeOutput(Buffer.byteLength(`,"report":${JSON.stringify(report)}`, "utf8"));
+    onInvalidDocumentsReport(report);
   }
+  return Object.freeze(results);
 }
 
 function resolveOptions(

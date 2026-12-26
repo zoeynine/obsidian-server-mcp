@@ -187,7 +187,24 @@ test("help rejects malformed arguments and extra fields through the SDK", async 
   }
 });
 
-test("published search examples query content, frontmatter and a scoped compound condition", async t => {
+test("search manuals describe report mode in both version modes and profiles", () => {
+  for (const managed of [false, true]) {
+    for (const textProfile of [false, true]) {
+      const options = { managed, textProfile };
+      const manual = readObsidianHelp("search_query", options).text;
+      assert.match(manual, /invalidDocuments: "report"/u);
+      for (const field of ["complete", "evaluated", "skipped", "details", "detailsTruncated"]) {
+        assert.ok(manual.includes("`" + field + "`") || manual.includes("`report." + field + "`"), field);
+      }
+      assert.match(manual, /first 20 skipped/iu);
+      assert.ok(jsonExamples(manual).some(example => example["invalidDocuments"] === "report"));
+      assert.match(readObsidianHelp("search", options).text, /invalidDocuments: "report"/u);
+      assert.doesNotMatch(readObsidianHelp("tag_list", options).text, /invalidDocuments/u);
+    }
+  }
+});
+
+test("published search examples query content, frontmatter and a scoped compound condition with a report", async t => {
   const { client, vault } = await createExampleClient(t);
   const examples = jsonExamples(helpText(await client.callTool({ name: OBSIDIAN_HELP_TOOL_NAME,
     arguments: { topic: "search_query" } })));
@@ -213,8 +230,14 @@ test("published search examples query content, frontmatter and a scoped compound
   for (const [index, example] of examples.entries()) {
     const result = await client.callTool({ name: "search_query", arguments: example });
     assert.notEqual(result.isError, true, JSON.stringify(result));
-    const matches = (result.structuredContent as { results: { filename: string; result: unknown; version: string }[] }).results;
+    const { results: matches, report } = result.structuredContent as {
+      results: { filename: string; result: unknown; version: string }[];
+      report?: unknown;
+    };
     assert.deepEqual(matches.map(entry => entry.filename).sort(), expected[index]);
+    assert.deepEqual(report, index === 2
+      ? { complete: true, evaluated: 3, skipped: 0, details: [], detailsTruncated: false }
+      : undefined);
     for (const match of matches) {
       assert.equal(match.result, true);
       assert.equal(match.version, computeContentVersion(notes[match.filename as keyof typeof notes]));

@@ -14,6 +14,7 @@ function tool(topic: string, title: string, paragraphs: readonly string[], examp
     examples.map(example => "\n\n```json\n" + JSON.stringify(example) + "\n```").join("") };
 }
 const versions = "For optional version controls and backup recovery, request help topic `versions`.";
+const scanFrontmatter = "On `vault_semantic.invalid_frontmatter` or `vault_semantic.unsupported_yaml`, the scan stops without partial results. `error.details.filename` gives only the first failing note's filename with its extension. Names can repeat across folders. Report the filename to the user without reading or repairing the note.";
 const completeRead = "Read the complete file with `vault_read` on this connection before changing existing content. A targeted read, document map or search result does not establish that review.";
 const sourceLimit = "Usually omit `maxBytes`. It limits the entire source file, even for one line or section. The default is 4 MiB, the maximum is 64 MiB (67,108,864 bytes), and 0 admits only empty files. On `vault_read.too_large`, retry with `error.details.observedSizeBytes` as `maxBytes` if it fits the maximum. Larger sources are unsupported.";
 const patchReview = "For ordinary calls, read the current file in full on this connection before patching, including property edits. Only pure heading or block `append` and `prepend` with no `within` can skip this step, using `content` or `markerAndContent`. If existing bytes would change, a complete read is still required.";
@@ -37,7 +38,7 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
     "Use `search_query` for content, tags and property conditions, `tag_list` for counts, and `reference_query` for link resolution. JsonLogic evaluates the expression against each Markdown note and returns truthy values, which can be booleans or selected data.",
     'For a phrase, try `{"query":{"in":["needle",{"var":"content"}]}}`. This direct literal search may include body lines in `matches`. Frontmatter-only hits and compound queries have no excerpts. Hosts can suppress excerpts on whole-Vault scans.',
     "Set `scope` to limit the scan. A path or glob condition only filters matches and does not reduce scanned files. Scan and result limits fail explicitly without partial success. Search does not establish a complete read for later replacement, move or deletion.",
-    "Request tool topic `search_query` for content, property and combined examples. Guides `tags` and `references` explain their coverage.",
+    "The default stops on invalid frontmatter. Explicit `invalidDocuments: \"report\"` skips only notes with `invalid_frontmatter` or `unsupported_yaml` and adds a completeness report. Check evaluated and skipped counts before interpreting empty results. Request tool topic `search_query` for fields and examples. Guides `tags` and `references` explain their coverage.",
   ]),
   guide("references", "Finding references to a target", [
     "Where enabled, use `direction: \"outgoing\"` with `source.path` to extract links from one note. To follow one supported Wikilink, pass its `raw` as `link` to `vault_read` with the source path as `sourcePath`.",
@@ -108,14 +109,19 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
   tool("search_query", "Select Markdown notes with JsonLogic", [
     "Evaluate `query` against `path`, `content`, `tags`, `frontmatter` and `stat`. Each result has `filename` and the truthy expression `result`. Use `var` to select data and `and` or `or` to combine conditions. Search does not record a complete read for editing.",
     "The first example searches all source text, including frontmatter. Only a direct `in` search for a nonblank single-line literal in `content` adds `matches` for body hits. Each `line` counts from 1 including frontmatter. Each `text` is original text without the line ending. Long lines show up to 120 UTF-16 units around the first hit with `truncated: true`. Each file shows up to three distinct lines and sets `moreLines: true` when more match.",
-    "The host can hide automatic excerpts for selected paths on whole-Vault searches (omitted `scope` or recursive root). Set `scope.directory` to a folder and choose `scope.recursive` to search it with excerpts. Explicit `result` values stay unchanged. Path/glob predicates only filter results. Exceeding `maxResults` or the 4 MiB result budget including escaped excerpts fails the query without partial results.",
+    "The host can hide automatic excerpts for selected paths on whole-Vault searches (omitted `scope` or recursive root). Set `scope.directory` to a folder and choose `scope.recursive` to search it with excerpts. Explicit `result` values stay unchanged. Path/glob predicates only filter results. Exceeding `maxResults` or the shared 4 MiB output budget for results, escaped excerpts and any report fails the query without partial results.",
+    "By default, success returns only `results`. " + scanFrontmatter,
+    "Explicit `invalidDocuments: \"report\"` skips whole notes only for `invalid_frontmatter` or `unsupported_yaml` during conversion. Skipped files and bytes still count toward scan budgets. Reading, traversal, evaluation and budget failures still fail the whole query. `tag_list` does not accept this option.",
+    "Report mode always returns `results` and `report` on success. `report.complete` is true when `skipped` is zero. `evaluated` includes nonmatches. Empty results apply only to evaluated notes. With `evaluated: 0` and a positive `skipped` count, every note was skipped. An empty scope has both counts at zero.",
+    "`details` lists the first 20 skipped notes in scan order, each with only `filename` (basename with extension) and `reason` (one of the two codes above). Repeated names count separately. `detailsTruncated` is true when `skipped` exceeds the number listed. Give these names to the user without reading or repairing the notes.",
     versions,
   ], [{ query: { in: ["needle", { var: "content" }] } },
     { query: { "==": [{ var: "frontmatter.status" }, "draft"] } },
-    { scope: { directory: "projects", recursive: true }, query: { and: [{ in: ["needle", { var: "content" }] }, { "==": [{ var: "frontmatter.status" }, "draft"] }] } }]),
+    { scope: { directory: "projects", recursive: true }, invalidDocuments: "report", query: { and: [{ in: ["needle", { var: "content" }] }, { "==": [{ var: "frontmatter.status" }, "draft"] }] } }]),
   tool("tag_list", "List tags and per-file counts", [
     "Return `tags` entries with `name` without `#` and `count`. Each file counts once per tag, and nested parent tags are included. Reads and searches expose direct tags.",
     "Scan limits and `maxTags` fail explicitly without partial success. Inline recognition can differ from Obsidian Desktop. Use `search_query` to find matching notes.",
+    scanFrontmatter,
   ], [{}]),
   tool("reference_query", "Find scoped references to a target", [
     "For outgoing mentions, where enabled, supply `direction: \"outgoing\"` and `source.path`. The `links` list preserves raw text and positions, including repeats. Only the source is read. Destinations are unverified. Pass one supported Wikilink's `raw` as `link` to `vault_read`, with `source.path` as `sourcePath`.",

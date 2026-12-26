@@ -4,6 +4,11 @@
 
 ### Added
 
+- `search_query` and `search_query_text` accept `invalidDocuments: "report"`
+  to skip whole notes with invalid frontmatter or unsupported YAML. The
+  response adds completeness, evaluated and skipped counts, and up to 20
+  filenames with reasons. The report shares the 4 MiB result budget.
+  Omitting the option keeps the original success shape and stops on errors.
 - Follow a complete Wikilink with `vault_read` or `vault_read_text` using
   `link` in place of `path`. Markdown notes, plain heading paths, display
   labels and block anchors share the reference resolver. Relative and
@@ -64,12 +69,12 @@
 
 ### Fixed
 
-- When invalid frontmatter or unsupported YAML stops a search, both
-  `search_query` and `search_query_text` now include the first affected
+- When invalid frontmatter or unsupported YAML stops a scan, `search_query`,
+  `search_query_text` and `tag_list` now include the first affected
   note's filename in `error.details.filename`. The existing error codes
   are preserved. The filename omits directories and may be ambiguous.
   This partially addresses [#1](https://github.com/zoeynine/obsidian-server-mcp/issues/1).
-  Tag listing is unchanged. Neither scan skips malformed notes.
+  Tag listing still stops without partial counts.
 - Missing-heading read errors explain unique-label string targets, exact
   case-sensitive matching and unsupported anchor/link syntax. Invalid heading
   patch targets now identify the exact-path requirement instead of suggesting

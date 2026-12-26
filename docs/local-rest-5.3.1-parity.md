@@ -36,7 +36,7 @@ has its own [bounded reference contract](reference-query.md). Stock stdio expose
 | `vault_patch` | One generic instruction with operation, scope, target and one payload carrier | Generic preparation plus shared atomic commit, required `ifMatch` or `ifMatchGuard`, no retries. Frontmatter operation table below is covered by fixtures. Never a specialized metadata tool. |
 | `vault_replace_text` | No pinned counterpart; independent server extension | `path`, `oldText`, `newText` and exactly one of `ifMatch` or `ifMatchGuard`. Whole-file literal, case-sensitive replacement of a unique nonempty old string in an existing text file; shared atomic commit and text limits, no parser or automatic retry. |
 | `vault_insert_heading` | No pinned counterpart; independent server extension | Exact parent/placement plus title and relative-heading body; server re-levels a subtree, checks that existing structure is unchanged, and uses the shared versioned atomic commit. See the tool manual for rejected boundary cases. |
-| `search_query` | JsonLogic evaluated against each Markdown NoteJson; retains the truthy result | Core entries keep `filename`, `result`, `version` and `versionGuard`. Optional `matches` and `moreLines` extend direct literal searches. MCP wraps entries in `{results:[...]}`. |
+| `search_query` | JsonLogic evaluated against each Markdown NoteJson; retains the truthy result | Core entries keep `filename`, `result`, `version` and `versionGuard`. Optional `matches` and `moreLines` extend direct literal searches. MCP defaults to `{results:[...]}`. Explicit `invalidDocuments: "report"` adds the bounded completeness report described below. |
 | `tag_list` | `{tags:[{name,count}]}`; names omit `#`, nested parents included | Same shape; shares parsed properties with NoteJson. Existing conservative inline lexer, deterministic case folding and per-file counts remain filesystem approximations of the Desktop cache. |
 | `vault_move` | `path`, `destination`, optional `allowOverwrite` (false); `{message:"OK",oldPath,newPath}`; Desktop link/history updates | Same names, normalization, filename-preserving directory suffix, parent creation, overwrite flag and result. Optional source `ifMatch` or `ifMatchGuard`. Filesystem move only; no link/history updates and no refusal based on backlinks. Same-filesystem only; details below. |
 | `vault_delete` | `path`, optional `permanent` (false); `{message:"OK"}`; Desktop trash preference | Same names/default and permanent option. Default uses Vault-local `.trash`, without Desktop preference lookup. Adds path/permanent and recoverable trashPath receipt. Optional `ifMatch` or `ifMatchGuard`. Regular files only; directory gap described below. |
@@ -115,15 +115,36 @@ literal string, and finite JSON values. Each invocation owns a worker with a
 10-second startup bound, 2-second per-note evaluation bound, 128 MiB old-space
 and 16 MiB young-space limits. At most four query workers are active. Every
 worker is released on success or failure. Results have a fixed 4 MiB bound for
-each evaluated value and aggregate accounting, including serialized excerpts
-and conservative per-result overhead. The outer MCP envelope and additional
-escaping of a Text block are separate. Overflow returns `search_query.budget_exceeded` with
+each evaluated value and aggregate accounting, including serialized excerpts,
+conservative per-result overhead and any invalid-document report. The outer
+MCP envelope and additional escaping of a Text block are separate. Overflow
+returns `search_query.budget_exceeded` with
 `budget: "maxOutputBytes"`; this is not a configurable input parameter. Crossing
 a bound fails the invocation without partial output.
 
+Both search profiles and version modes accept optional
+`invalidDocuments: "report"`. Omission retains the existing successful shape
+and stops at the first conversion failure. Report mode skips a whole note only
+for `invalid_frontmatter` or `unsupported_yaml`, charging its file and source
+bytes to the scan budgets. It returns `results` plus
+`report: {complete, evaluated, skipped, details, detailsTruncated}` even when
+no notes were skipped. `complete` means no skipped notes, `evaluated` includes
+valid nonmatches, and `skipped` is the total skipped note count. `details`
+contains the first 20 skipped notes in scan order, each with a basename
+including extension and one of the two reason codes. Duplicate basenames are
+counted and listed separately. `detailsTruncated` means some skipped notes
+are omitted from the details. These filenames identify notes for the user
+without disclosing directories, properties or source text.
+
+Empty results concern only evaluated notes. With no evaluated notes and a
+positive skipped count, every scanned note was skipped and query outcomes
+are unknown. The report and results share the fixed output budget. Source,
+traversal, evaluation and budget failures still fail the entire invocation
+without partial output. `tag_list` retains complete-or-error behavior.
+
 JsonLogic recognizes a single-key object as an operator expression. Multi-key
 objects remain literal data; `{"a":1,"b":2}` returns that truthy object for every
-scanned note. Use `and` or `or` to combine conditions.
+evaluated note. Use `and` or `or` to combine conditions.
 
 Only a top-level `in` with a nonblank, single-line string literal and direct
 `content` variable adds matching lines. The worker checks for exact occurrences
@@ -143,6 +164,14 @@ generation and its output charge for these paths. All files still count
 toward scan and result limits. This only controls automatic previews.
 Explicit expression results, including requests for content, are unchanged.
 
+`searchVaultQuery` and `SearchQueryUseCase` retain their array return contract.
+Embedding hosts should forward search options unchanged to `searchVaultQuery`,
+optionally adding `wholeVaultPreviewExclusions`. For an explicit report
+request, MCP supplies `onInvalidDocumentsReport(report)` through those options.
+Core invokes it only after the scan and output-budget checks succeed. A host
+that does not support or forward this callback cannot return a successful
+report request.
+
 Scan defaults / maxima remain 20,000 / 200,000 entries, 5,000 / 50,000 Markdown
 files, 4 / 64 MiB per file and 64 MiB / 1 GiB total source bytes. Query results
 default to 500, maximum 10,000. Tag results default to 5,000, maximum 50,000.
@@ -153,12 +182,13 @@ The filesystem evaluator always supplies the actual content from its safe read,
 including for computed `var` access. It does not reproduce upstream's optimization
 that empties `content` unless the serialized query contains the literal word.
 
-Malformed/non-mapping YAML, aliases, anchors, explicit tags, complex keys,
-duplicate keys and non-JSON values fail explicitly. This bounds expansion and
-avoids disagreement between metadata parsing and the upstream structural
-parser. `...` can terminate full-read metadata; structured targeting requires
-the upstream `---` delimiter. Inline Markdown tags remain a conservative
-subset rather than a claim to reproduce Obsidian's private parser.
+The parser rejects malformed/non-mapping YAML, aliases, anchors, explicit
+tags, complex keys, duplicate keys and non-JSON values. Search applies the
+default failure or explicit report policy described above. This bounds
+expansion and avoids disagreement between metadata parsing and the upstream
+structural parser. `...` can terminate full-read metadata. Structured targeting
+requires the upstream `---` delimiter. Inline Markdown tags remain a
+conservative subset of Obsidian's private parser behavior.
 
 ## Generic frontmatter patch table
 

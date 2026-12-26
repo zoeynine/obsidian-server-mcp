@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { isMap, isScalar, parseDocument, visit } from "yaml";
 import type { VaultDocumentReadResult } from "../file/read-vault-document.js";
 import { extractDocumentTags } from "../tag/extract-document-tags.js";
@@ -95,4 +96,30 @@ export function toNoteJson(document: VaultDocumentReadResult): NoteJson {
     path: document.path, content: document.content, tags, frontmatter,
     stat: { ctime: document.createdAtMs ?? 0, mtime: document.modifiedAtMs, size: document.sizeBytes },
   };
+}
+
+export interface InvalidScanDocument {
+  readonly filename: string;
+  readonly reason: "invalid_frontmatter" | "unsupported_yaml";
+}
+
+/** Only conversion failures can become skipped documents. Keep both paths basename-only. */
+export function noteForScan(document: VaultDocumentReadResult): NoteJson;
+export function noteForScan(document: VaultDocumentReadResult, mode: "report" | undefined): NoteJson | InvalidScanDocument;
+export function noteForScan(document: VaultDocumentReadResult, mode?: "report"): NoteJson | InvalidScanDocument {
+  try {
+    return toNoteJson(document);
+  } catch (error) {
+    if (!(error instanceof VaultSemanticError) ||
+        (error.code !== "invalid_frontmatter" && error.code !== "unsupported_yaml")) {
+      throw error;
+    }
+    const filename = posix.basename(document.path);
+    if (mode === "report") return Object.freeze({ filename, reason: error.code });
+    const reason = error.code === "invalid_frontmatter" ? "Invalid frontmatter" : "Unsupported YAML in frontmatter";
+    throw new VaultSemanticError(error.code,
+      `${reason}. Report the filename to the user for identification only. Names can repeat across folders. Do not read or repair the note.`,
+      { filename },
+    );
+  }
 }

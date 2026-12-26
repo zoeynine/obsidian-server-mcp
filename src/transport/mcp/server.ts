@@ -12,8 +12,11 @@ import type { GetVaultDocumentMapOptions, VaultDocumentMapResult } from "../../c
 import { MAX_VAULT_LIST_ENTRIES, type ListVaultEntriesOptions } from "../../core/list/list-vault-entries.js";
 import { MAX_DOCUMENT_MAP_HEADINGS } from "../../core/document/document-map-limits.js";
 import { MAX_MATCH_LINES, MAX_MATCH_TEXT_LENGTH } from "../../core/search/content-matches.js";
-import { MAX_SEARCH_QUERY_ENTRIES, MAX_SEARCH_QUERY_FILES, MAX_SEARCH_QUERY_FILE_BYTES, MAX_SEARCH_QUERY_RESULTS, MAX_SEARCH_QUERY_TOTAL_BYTES,
-  type SearchVaultQueryOptions, type SearchVaultQueryResultEntry } from "../../core/search/search-vault-query.js";
+import {
+  DEFAULT_SEARCH_QUERY_MAX_FILES, MAX_SEARCH_QUERY_ENTRIES, MAX_SEARCH_QUERY_FILES, MAX_SEARCH_QUERY_FILE_BYTES,
+  MAX_SEARCH_QUERY_REPORT_DETAILS, MAX_SEARCH_QUERY_RESULTS, MAX_SEARCH_QUERY_TOTAL_BYTES,
+  type SearchVaultQueryOptions, type SearchVaultQueryReport, type SearchVaultQueryResultEntry,
+} from "../../core/search/search-vault-query.js";
 import { MAX_TAG_LIST_TAGS, type ListVaultTagsOptions, type ListVaultTagsResult } from "../../core/tag/list-vault-tags.js";
 import { mapSearchQueryToolError } from "./search-query-errors.js";
 import { mapTagListToolError } from "./tag-list-errors.js";
@@ -312,6 +315,8 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
       documentMapInput, documentMapOutput, runDocumentMap, mapDocumentMapError, undefined, true);
   }
   const searchInput = z.object({ ...scanShape, query: z.record(z.string(), z.json()),
+    invalidDocuments: z.literal("report").optional()
+      .describe('Omit to stop on the first error. "report" skips whole notes with invalid frontmatter or unsupported YAML. Check report.complete. Skipped names can repeat. Report them to the user without opening or repairing notes.'),
     scope: z.object({ directory: z.string(), recursive: z.boolean() }).strict().optional()
       .describe('Optional scan scope; omit for a recursive whole-Vault scan. directory "" is root; recursive=false scans only direct child files.'),
     maxResults: z.number().int().min(1).max(MAX_SEARCH_QUERY_RESULTS).optional()
@@ -320,13 +325,38 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
     line: z.number().int().positive(), text: z.string().min(1).max(MAX_MATCH_TEXT_LENGTH),
     truncated: z.literal(true).optional(),
   }).strict();
-  const searchOutput = z.object({ results: z.array(z.object({
+  const searchReport = z.object({
+    complete: z.boolean(),
+    evaluated: z.number().int().nonnegative().describe("Notes evaluated, including nonmatches."),
+    skipped: z.number().int().nonnegative().describe("Notes skipped without evaluation. Their query results are unknown."),
+    details: z.array(z.object({
+      filename: z.string().regex(/^[^/\\:\u0000-\u001f\u007f]+\.[mM][dD]$/u),
+      reason: z.enum(["invalid_frontmatter", "unsupported_yaml"]),
+    }).strict()).max(MAX_SEARCH_QUERY_REPORT_DETAILS),
+    detailsTruncated: z.boolean(),
+  }).strict().refine(({ complete, skipped, details, detailsTruncated }) =>
+    complete === (skipped === 0) && details.length === Math.min(skipped, MAX_SEARCH_QUERY_REPORT_DETAILS) &&
+    detailsTruncated === (skipped > details.length));
+  const searchOutput = z.object({ report: searchReport.optional(), results: z.array(z.object({
     filename: z.string(), ...outputVersions, result: z.json(),
     matches: z.array(matchLine).min(1).max(MAX_MATCH_LINES).optional(),
     moreLines: z.literal(true).optional(),
   }).strict()) }).strict();
-  const runSearch = async ({query, ...searchOptions}: z.infer<typeof searchInput>) =>
-    ({ results: await dependencies.searchQuery(query, defined(searchOptions) as SearchVaultQueryOptions) });
+  const runSearch = async ({ query, invalidDocuments, ...searchOptions }: z.infer<typeof searchInput>) => {
+    const options = defined(searchOptions) as SearchVaultQueryOptions;
+    if (invalidDocuments === undefined) return { results: await dependencies.searchQuery(query, options) };
+
+    // A host that drops the callback cannot attest to coverage. Never infer it from matches.
+    let received: SearchVaultQueryReport | undefined;
+    const results = await dependencies.searchQuery(query, {
+      ...options, onInvalidDocumentsReport: report => { received = report; },
+    });
+    const report = searchReport.parse(received);
+    if (report.evaluated < results.length || report.evaluated + report.skipped > (options.maxFiles ?? DEFAULT_SEARCH_QUERY_MAX_FILES)) {
+      throw new Error("Inconsistent search coverage");
+    }
+    return { report, results };
+  };
   const searchDescription = 'JsonLogic over path, content, tags, frontmatter and stat. Only scope narrows the scan. Path/glob predicates filter results. ' +
     'Truthy results for {"query":{"in":["word",{"var":"content"}]}} may include excerpts with line numbers from up to three body lines per note. Overflow fails the query.';
   if (!textProfile) {
