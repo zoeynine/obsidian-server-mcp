@@ -19,6 +19,22 @@ group, ACL, mount or container settings. MCP contains no deployment authorizatio
 policy. Local tests use disposable fixtures; Linux filesystem and permissions
 validation remains a separate platform qualification.
 
+## Automatic version checks
+
+Managed versions are **unreleased development changes** in this working tree.
+Published tags retain the contracts documented with their own source.
+See [Unreleased](CHANGELOG.md#unreleased).
+
+The default `managed` mode remembers complete reads on this connection. Read
+an existing note in full before replacing, moving or deleting it. Appends,
+unique literal edits and pure insertions can run consecutively. The server
+saves changed or removed content before publication and cleans up its own
+backups after 30 days. Both standard and Text clients use the same rules.
+
+See [managed versions and backup recovery](docs/managed-versions.md) or call
+`obsidian_help({"topic":"versions"})`. Clients that require the original
+explicit version fields can set `OBSIDIAN_VERSION_MODE=legacy`.
+
 ## Quick start
 
 Install **Node.js 22 or newer** with npm on Linux. CI checks Node 22 and 24.
@@ -114,7 +130,7 @@ copyright and complete MIT notice are retained in
 
 ## Implemented MCP tools
 
-Default tools have strict input/output schemas. Text-tool success payloads appear
+Default tools have strict input/output schemas. Standard-profile text results appear
 once in `structuredContent`, with empty content. Attachment payloads appear once
 in native MCP `content`, with only metadata in `structuredContent`. Business failures return
 `isError: true` and a single JSON text block containing `error.code`, `error.message`
@@ -126,21 +142,21 @@ filesystem paths or stacks.
 | --- | --- |
 | `obsidian_help` | Topic index when `topic` is omitted; only the requested usage section otherwise |
 | `vault_list` | Sorted `{files}` with directory suffixes; omit `path` or use `""` for the Vault root |
-| `vault_read` | Whole file or selected heading/block/frontmatter value, with exact-byte version; exact heading path or unique label shorthand |
+| `vault_read` | Read by path or follow a Wikilink to a Markdown note, heading or block. Only a complete read records the exact-byte version |
 | `vault_read_binary` | Image preview, signed download link or explicit bytes for non-PDF attachments; PDF is unsupported; see `obsidian_help` topic `binary` |
 | `vault_get_document_map` | Nested heading addresses, block IDs and frontmatter keys, including duplicate disambiguators |
 | `search_query` | JsonLogic over note text, paths and properties, retaining truthy values in `{results}` within scan/result limits |
-| `reference_query` | Read-only references to a file/heading/block within explicit source and resolution scopes; matches and uncertainties with source versions |
+| `reference_query` | Extract one note's outgoing links, or find incoming references to a file/heading/block within explicit scopes |
 | `tag_list` | Direct tags and nested parents with per-file counts |
-| `vault_write` | Atomic text create/replace; existing files require `ifMatch` or `ifMatchGuard` |
-| `vault_append` | Atomic append; existing files require `ifMatch` or `ifMatchGuard`; missing LF added first as in Local REST |
-| `vault_patch` | Generic heading/block/frontmatter instruction; requires `ifMatch` or `ifMatchGuard` |
+| `vault_write` | Create a file or replace an existing file after a complete read |
+| `vault_append` | Append to the current file, adding a missing LF first |
+| `vault_patch` | Patch a heading, block or property. Read first for destructive or positional edits |
 | `vault_insert_heading` | Insert a heading subtree under an exact parent at a structured position; calculates depth and rejects changes to existing structure |
-| `vault_replace_text` | Atomic literal replacement of one unique exact string in an existing text file; requires `ifMatch` or `ifMatchGuard` |
-| `vault_move` | Move a file; destination suffix and optional `allowOverwrite` follow Local REST |
-| `vault_delete` | Recoverable Vault-local trash by default; `permanent: true` permanently deletes a file |
+| `vault_replace_text` | Atomic literal replacement of one unique exact string in an existing text file |
+| `vault_move` | Read the source first. To replace a destination, read it too and set `allowOverwrite` |
+| `vault_delete` | Read first. `permanent: true` skips trash. Both modes retain a managed backup |
 
-The stdio entry exposes thirteen Vault tools plus the static `obsidian_help` manual.
+The stdio entry exposes fourteen Vault tools plus the static `obsidian_help` manual.
 An embedded read-only composition exposes five text/discovery tools plus help,
 can add the binary reader and reference query, and can omit the mutation store. There are no mutation stubs. `search_simple` and
 its unused implementation are removed.
@@ -155,10 +171,39 @@ reference query implements the [bounded filesystem reference contract](docs/refe
 JsonLogic
 supports coercion, arithmetic, collections, defaults, glob and bounded regexp;
 it is no longer predicate-only. There is no search database or whole-Vault snapshot.
+Search preserves each expression's truthy `result`. For a literal word or
+phrase, try `{"query":{"in":["needle",{"var":"content"}]}}`. Both profiles
+also return up to three matching body lines per note when available.
+An embedding host can omit automatic excerpts for selected files and
+folders on whole-Vault searches. Searching a named directory still shows
+matching lines. This display preference leaves explicit query values intact.
 
 Operational note: under the current server parser semantics, malformed or
 unsupported frontmatter in a single note can make whole-Vault `search_query`
 and `tag_list` fail explicitly.
+
+### Link-aware hosts
+
+The stdio entry enables Wikilink reading and single-note outgoing queries.
+Embedding hosts opt in through dependencies, using their existing sandbox and
+safe document reader. Import the functions and types from the package entry.
+
+```ts
+const linkDependencies: VaultMcpServerDependencies = {
+  ...dependencies,
+  readLink: (link, options) =>
+    readLinkedVaultNote(sandbox, readDocument, link, options),
+  referenceQuery: input => queryReferences(sandbox, readDocument, input),
+  outgoingQuery: input => queryOutgoingReferences(sandbox, readDocument, input),
+};
+const server = createVaultMcpServer(linkDependencies);
+```
+
+The same dependencies work with the standard and Text profiles. Omitting
+`readLink` retains path-only reads. Omitting `outgoingQuery` retains the
+original incoming query contract. These capabilities use the existing tools,
+so a full composition still has 15 tools. The [reading](#finding-and-reading-notes)
+and [reference](#finding-references-to-a-target) guides show the calls.
 
 ### Optional text-only reading
 
@@ -177,30 +222,39 @@ in one text block. Business errors retain `isError: true` and their existing
 payloads. Chinese characters are emitted directly.
 
 `vault_read_text` presents whole-file reads in two text blocks: the first contains
-all metadata (`path`, `version`, `versionGuard`, `tags`, `frontmatter`, `stat`) plus
-`textField: "content"`; the second is the original `content` string. Heading/block
-reads also use two blocks: `{path,version,versionGuard,textField:"result"}` and the reader's
+metadata (`path`, `tags`, `frontmatter`, `stat`) plus
+`textField: "content"`; the second is the original `content` string. Line and heading/block
+reads also use two blocks: `{path,textField:"result"}` and the reader's
 unchanged result string. Empty text remains an empty second block. No trimming,
 unescaping, newline conversion or code fences are applied. Frontmatter target
-reads retain single-block `{path,version,versionGuard,result}` JSON for every value type,
+reads retain single-block `{path,result}` JSON for every value type,
 including strings. Heading/block reads retain their existing semantic behavior,
-including relative heading levels; use a whole-file read for exact replacement.
+including relative heading levels. Copy exact source from whole-file or line reads.
 
 A full composition has 15 tools in either profile. The text profile replaces
 the four original names rather than adding duplicate choices. The other eleven
-names and all operation semantics are shared. The standard profile's output
-formats remain unchanged; the standard stdio entry uses that default profile.
+names and all operation semantics are shared. The stdio entry uses the standard profile by default.
 Every client discovering an endpoint sees that endpoint's selected tool list.
 
-A host serving clients with different presentation needs can select fixed options
-by endpoint while sharing the same Vault dependencies and mutation store:
+A write-capable host can select fixed presentation options for two endpoints
+serving the same authenticated connection.
 
 ```ts
-const standardServer = createVaultMcpServer(dependencies);
-const textServer = createVaultMcpServer(dependencies, {
+const connectionDependencies = {
+  ...dependencies,
+  mutations: dependencies.mutations.forConnection(),
+};
+const standardServer = createVaultMcpServer(connectionDependencies);
+const textServer = createVaultMcpServer(connectionDependencies, {
   toolProfile: "text",
 });
 ```
+
+Keep a separate managed store for each authenticated connection. This lets
+standard and Text requests share that connection's remembered reads.
+Passing an ordinary base store to each server creates separate read histories.
+See [connection lifetime](docs/managed-versions.md#connection-lifetime) for
+request-scoped hosts and backup maintenance.
 
 Use separate MCP server/transport instances for the endpoints. Register options
 are local to each instance; the standard instance neither lists nor accepts calls
@@ -232,12 +286,18 @@ its opening notice identifies that situation and any registered counterpart.
 Unknown topics return a recoverable error with this endpoint's index. Help
 reads no Vault data, makes no network calls and performs no mutations.
 
-The marked guides below and the canonical [tool manual](docs/tool-help.md) are
-the documentation sources. Text aliases reuse canonical tool content and add
+Managed help uses [concise entries](src/transport/mcp/managed-help.ts) and shared
+guides. The marked guides below and the [tool manual](docs/tool-help.md)
+document the **legacy** explicit-guard mode. Text aliases reuse canonical tool content and add
 only presentation notes; they do not maintain separate contracts. Edit these
 sources, run `npm run generate:help`, and commit the generated module.
 `npm run check:help` detects drift; builds also regenerate it. Runtime help uses
 bundled strings, so a deployed package needs neither Markdown source file.
+
+## Legacy guide reference
+
+The following marked guides describe `OBSIDIAN_VERSION_MODE=legacy`. For the
+default workflow see [managed versions](docs/managed-versions.md).
 
 <!-- obsidian-help:read -->
 ### Finding and reading notes
@@ -249,17 +309,31 @@ For a known heading label, `targetType: "heading", target: "Setup"` reads it
 directly when that exact label is unique in the document. Arrays remain exact
 full paths: `["Setup"]` names a top-level heading, not a shorthand. Ambiguous
 labels fail with candidate full paths; choose one explicitly or consult the map.
-Use a whole-file read for full context or an exact source slice for replacement.
+Use a whole-file read for full context. For the source behind a search hit,
+pass its one-based `line` as `startLine` to `vault_read`. Add `endLine` for
+an inclusive range. The `result` string preserves the source, including
+internal line breaks, and omits the last selected line ending.
 Targeted heading levels are relative; inspect the whole file or map to verify
 stored nesting after a structural change.
+
+To follow a Markdown note's Wikilink directly, pass `link` in place of `path`.
+For example, `vault_read({"link":"[[notes/B#Decision|the decision]]"})`
+reads that section. Use `sourcePath: "notes/A.md"` with `[[./B]]` or
+`[[#Decision]]` to identify the referring note. A displayed alias does not
+change the destination. Keep explicit `target` fields and line ranges for
+path-based reads. A short name needs a complete visible filename inventory.
+Ambiguity, incomplete inventory or a failed anchor returns an error. Only
+returning the linked note's complete content records its final path and
+version for managed writes. These calls also work with `vault_read_text`.
 
 Both map and read return the full exact-byte `version` and a 16-hex
 `versionGuard`. Copy either `version` into `ifMatch` or `versionGuard` into
 `ifMatchGuard` for later mutations, never both. The short guard has lower
 collision strength; see guide `write`. A read is not a lock on the note.
 If a write reports a conflict, reread and reconcile before another attempt.
-`maxBytes` admits the entire source document, even for a small target; narrowing
-the target does not bypass file-size limits or frontmatter parsing.
+For reads and maps, `maxBytes` limits the entire source file. Omit it for
+4 MiB. The maximum is 64 MiB and 0 permits only empty files. Use a target
+or line range to shorten the response. Line reads skip frontmatter parsing.
 
 Ask for tool topics `vault_list`, `vault_get_document_map` and `vault_read`
 for limits, targeted-read examples and size-error recovery. For attachments use
@@ -294,8 +368,11 @@ match can find link-shaped text but does not establish a backlink. Inspect
 selected notes with `vault_get_document_map` and targeted or full `vault_read`.
 
 JsonLogic evaluates an expression against each Markdown note. An operator has
-one key; combine conditions with `and` or `or`. The returned value is the
-expression's truthy result, which may be a boolean or data rather than a snippet.
+one key. For a phrase, use `{"query":{"in":["needle",{"var":"content"}]}}`.
+Check `matches` for line numbers and short original passages before opening
+a note. A hit confined to frontmatter has no body lines. A whole-Vault scan
+can also omit excerpts for folders or files selected by the host. Other queries,
+including `and` and `or`, keep their usual truthy `result` without excerpts.
 Use `scope` to choose the scan before adding predicates. A path/glob predicate
 filters matches without reducing scan work; `maxTotalBytes` counts scanned
 bytes, not response size. Scan and result overflow fail without partial success;
@@ -309,17 +386,37 @@ content/frontmatter/compound examples. Guide `tags` explains aggregation;
 <!-- obsidian-help:references -->
 ### Finding references to a target
 
-Use `reference_query` when spelling alone cannot decide whether a link points
-to a particular file, heading or block. Choose a source `scope` for Markdown
+Suppose `notes/A.md` contains `[[notes/B#Decision|the decision]]`.
+Start by listing A's outgoing mentions, follow the selected Wikilink, then
+find where other notes refer to the same section.
+
+```text
+reference_query({"direction":"outgoing","source":{"path":"notes/A.md"}})
+vault_read({"link":"[[notes/B#Decision|the decision]]","sourcePath":"notes/A.md"})
+reference_query({"scope":{"directory":"notes","recursive":true},"target":{"path":"notes/B.md","heading":["Decision"]}})
+```
+
+Outgoing queries read only the explicit Markdown source. The result's `links`
+retain each occurrence's `raw`, `href`, syntax, embed flag and source position.
+Two mentions of the same destination remain two occurrences. These are source
+mentions with unchecked targets. They include missing or unsupported local
+destinations and do not establish that an anchor exists. Follow a supported
+Wikilink using its `raw` and the result's `source.path`. Extracting links does
+not register a complete read for managed writes. It does not read neighbors.
+
+Omit `direction` for the existing incoming query. Use `reference_query` when
+spelling alone cannot decide whether a link points to a particular file,
+heading or block. Choose a source `scope` for Markdown
 bodies and a `resolutionScope` for the filename inventory used to resolve links.
 The inventory defaults to the source scope. A recursive root inventory can
 establish uniqueness for a bare wikilink; a partial inventory cannot prove it.
 
 Treat confirmed `matches` separately from `uncertain` occurrences. Uncertain
 links may be unrelated to the requested target. Completeness describes only the
-declared scopes and supported syntax: incoming links outside the source scope
-remain unknown. This is neither a persisted link graph nor an atomic Vault
-snapshot. The tool performs no repair or mutation.
+declared scopes and supported syntax. Incoming links outside the source scope
+remain unknown. An occurrence's line and column lead back to its original
+context. Incoming coverage reports `atomicSnapshot: false`. Both directions
+run on demand without a persisted index. The tool performs no repair or mutation.
 
 Ask for tool topic `reference_query` for target syntax, locators, limits and
 examples. Use guide `search` for literal candidate discovery and `read` to
@@ -364,7 +461,7 @@ receipt returns the canonical `headingPath` and actual `headingLevel` in the
 saved version, so callers can check placement and reuse the exact address.
 See its tool topic for root placement, before/after anchors and boundary recovery.
 
-Heading content uses relative levels. In the default `content` scope, input
+Heading content without `within` uses relative levels. In the default `content` scope, input
 `#` becomes a child of the selected heading. With `markerAndContent`
 prepend/append it is relative to the target's actual parent; skipped levels
 can change nesting. Whole-subtree replacement with children fails with
@@ -388,7 +485,7 @@ Choose the operation that matches the intended change:
 
 - `vault_write`: create a text file or replace its entire content.
 - `vault_append`: add literal text at the end, creating a missing file.
-- `vault_replace_text`: replace one unique literal slice from a whole-file read.
+- `vault_replace_text`: replace one unique literal slice from a whole-file or line read.
 - `vault_patch`: edit a semantic heading, body block or typed property.
 - `vault_insert_heading`: add a heading and its subtree at a structured position.
 
@@ -397,7 +494,9 @@ copy the returned `versionGuard` unchanged into `ifMatchGuard`. Alternatively,
 pass the full `version` as `ifMatch`; its strict exact-match contract is unchanged.
 Supply exactly one: both together fail with `vault_mutation.conflicting_preconditions`,
 even when they agree. Exact replacement needs the original slice and token from
-the same whole-file read. Create with write/append without either token only
+the same read. A failed exact match can include a short `difference` hint
+for a possible single-character error. Check the current line before editing.
+Create with write/append without either token only
 when the path is missing. A token for a missing file cannot create it.
 
 `versionGuard` is exactly 16 lowercase hex characters: the first 64 bits of
@@ -453,11 +552,11 @@ not a client authorization policy or a cross-process filesystem lock.
 Ask for the relevant tool topic for its parameter limits and actionable errors.
 <!-- /obsidian-help -->
 
-The mutation path is deliberately small:
+### Shared publication checks
 
-1. Serialize the relative path across store instances in this process; safely
-   read existing bytes and require `ifMatch` or `ifMatchGuard` for existing write/append
-   and every patch/exact replacement. Validate the prepared text before changing files.
+1. Serialize the relative path across store instances in this process. Check
+   the current bytes against the applicable precondition, validate the prepared
+   text and save a backup where required in managed mode.
 2. Create missing parent directories through the shared sandbox. Write a hidden
    `.obsidian-mcp-<random>.tmp` beside the target using exclusive creation.
    Normal OS creation defaults inherit directory permissions/default ACLs;
@@ -472,10 +571,7 @@ Temporary files are blocked by the same protected-path policy and omitted from
 list/search/tag discovery. Failed writes remove their exact temp name after
 identity checks. Unsafe/failed cleanup is reported; a successful create with a
 leftover temp returns an explicit saved-note warning, not a misleading failure.
-Missing parent directories can remain after a failed operation. No startup
-orphan sweeper, parent-directory fsync, durability modes or permission manager
-is included. A single file fsync is retained before publication; this is not a
-power-loss durability guarantee.
+Missing parent directories can remain after a failed operation. The live note publication uses file fsync. A power loss can still affect a saved note.
 
 New file inodes inherit deployment permissions from the destination directory.
 MCP does not preserve/reassign per-file ownership or ACLs. Linux validation must
@@ -494,10 +590,13 @@ on each deployment's operating system and filesystem.
 Stdio requires only `OBSIDIAN_VAULT_ROOT`; no staging-root or policy-module
 configuration is needed. Protocol output uses stdout; diagnostics use stderr.
 Write/append/patch/exact-replacement/heading-insertion success is a compact `message: "OK"`
-receipt with path, exact-byte version, versionGuard, `beforeSizeBytes`, final `sizeBytes`,
+receipt with path, `beforeSizeBytes`, final `sizeBytes`,
 `created` and any warnings. Exact replacement adds `replacementCount: 1`;
 heading insertion adds canonical `headingPath` and actual `headingLevel` for the
 saved version. The note body is not echoed.
+
+The next guide covers legacy file operations. Default managed mode also
+checks overwritten destinations and backs up deleted or replaced bytes.
 
 <!-- obsidian-help:files -->
 ## Moving and deleting files

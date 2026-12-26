@@ -10,13 +10,22 @@ export interface ReadVaultNoteOptions extends ReadVaultDocumentOptions {
   readonly targetType?: "heading" | "block" | "frontmatter";
   readonly target?: readonly string[] | string;
   readonly scope?: ReadScope;
+  readonly startLine?: number;
+  readonly endLine?: number;
 }
 export type VaultNoteReadResult = (NoteJson & { readonly version: string; readonly versionGuard: VersionGuard }) |
   { readonly path: string; readonly version: string; readonly versionGuard: VersionGuard; readonly result: JsonValue };
 
 /** One safe read supplies both the exact-byte token and selected value. */
 export async function readVaultNote(reader: VaultDocumentReader, path: string, options: ReadVaultNoteOptions = {}): Promise<VaultNoteReadResult> {
-  const { targetType, target, scope, maxBytes } = options;
+  const { targetType, target, scope, maxBytes, startLine, endLine } = options;
+  const lineRange = startLine !== undefined || endLine !== undefined;
+  if (lineRange && (targetType !== undefined || target !== undefined || scope !== undefined ||
+      startLine === undefined || !Number.isSafeInteger(startLine) || startLine < 1 ||
+      (endLine !== undefined && (!Number.isSafeInteger(endLine) || endLine < startLine)))) {
+    throw new VaultSemanticError("invalid_line_range",
+      "Use a positive integer startLine and an optional inclusive endLine at or after it. Omit targetType, target and scope.");
+  }
   if ((targetType === undefined) !== (target === undefined) ||
       (scope !== undefined && targetType === undefined) ||
       (scope !== undefined && !["content", "marker", "markerAndContent"].includes(scope))) {
@@ -42,6 +51,10 @@ export async function readVaultNote(reader: VaultDocumentReader, path: string, o
     if (scope !== undefined && address) address.scope = scope;
   }
   const document = await reader(path, maxBytes === undefined ? {} : { maxBytes });
+  if (startLine !== undefined) {
+    return { path: document.path, version: document.version, versionGuard: document.versionGuard,
+      result: readLineRange(document.content, startLine, endLine ?? startLine) };
+  }
   if (!address) return { ...toNoteJson(document), version: document.version, versionGuard: document.versionGuard };
   const source = withoutBom(document.content);
   if (headingLabel !== undefined) address = { targetType: "heading", target: resolveUniqueHeadingLabel(source, headingLabel),
@@ -50,6 +63,23 @@ export async function readVaultNote(reader: VaultDocumentReader, path: string, o
   const result = readTarget(source, address);
   return { path: document.path, version: document.version, versionGuard: document.versionGuard,
     result: requireJson(result.kind === "frontmatter" ? result.value : result.content) };
+}
+
+/** Preserve source text between line boundaries without parsing or splitting the whole file. */
+function readLineRange(source: string, startLine: number, endLine: number): string {
+  const breaks = /\r\n?|\n/gu;
+  let line = 0, lineStart = 0, selectedStart = 0;
+  // A terminal newline closes its line; it does not introduce another empty line.
+  while (lineStart < source.length) {
+    line++;
+    if (line === startLine) selectedStart = lineStart;
+    const next = breaks.exec(source);
+    if (line === endLine) return source.slice(selectedStart, next?.index ?? source.length);
+    if (!next) break;
+    lineStart = breaks.lastIndex;
+  }
+  throw new VaultSemanticError("invalid_line_range", "Requested line range exceeds the document",
+    { startLine, endLine, lineCount: line });
 }
 
 function resolveUniqueHeadingLabel(source: string, label: string): string[] {

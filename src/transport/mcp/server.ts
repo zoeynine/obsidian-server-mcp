@@ -4,11 +4,14 @@ import * as z from "zod/v4";
 import { EngineError, TargetNotFoundError } from "markdown-patch";
 import { VaultTextError } from "../../core/file/text-policy.js";
 import { VaultSemanticError } from "../../core/document/note-json.js";
-import { MAX_VAULT_DOCUMENT_BYTES } from "../../core/file/read-vault-document.js";
+import { MAX_VAULT_DOCUMENT_BYTES, VaultDocumentNotFoundError } from "../../core/file/read-vault-document.js";
 import type { ReadVaultNoteOptions, VaultNoteReadResult } from "../../core/document/read-vault-note.js";
+import type { ReadVaultLinkOptions } from "../../core/reference/read-linked-vault-note.js";
+import { MAX_REFERENCE_LENGTH } from "../../core/reference/wikilink.js";
 import type { GetVaultDocumentMapOptions, VaultDocumentMapResult } from "../../core/document/get-vault-document-map.js";
 import { MAX_VAULT_LIST_ENTRIES, type ListVaultEntriesOptions } from "../../core/list/list-vault-entries.js";
 import { MAX_DOCUMENT_MAP_HEADINGS } from "../../core/document/document-map-limits.js";
+import { MAX_MATCH_LINES, MAX_MATCH_TEXT_LENGTH } from "../../core/search/content-matches.js";
 import { MAX_SEARCH_QUERY_ENTRIES, MAX_SEARCH_QUERY_FILES, MAX_SEARCH_QUERY_FILE_BYTES, MAX_SEARCH_QUERY_RESULTS, MAX_SEARCH_QUERY_TOTAL_BYTES,
   type SearchVaultQueryOptions, type SearchVaultQueryResultEntry } from "../../core/search/search-vault-query.js";
 import { MAX_TAG_LIST_TAGS, type ListVaultTagsOptions, type ListVaultTagsResult } from "../../core/tag/list-vault-tags.js";
@@ -18,10 +21,12 @@ import { mapVaultDocumentMapToolError } from "./vault-document-map-errors.js";
 import { mapVaultListToolError } from "./vault-list-errors.js";
 import { mapVaultReadToolError } from "./vault-read-errors.js";
 import { mapVaultMutationToolError } from "./vault-mutation-errors.js";
-import type { VaultMutationStore } from "../../core/mutation/vault-mutations.js";
+import { everydayInput, managedMutationError, withoutVersions } from "./managed-versions.js";
+import type { VaultMutationResult, VaultMutationStore } from "../../core/mutation/vault-mutations.js";
+import { parseContentVersion } from "../../core/version/content-version.js";
 import { MAX_TEXT_REPLACEMENT_INPUT_BYTES } from "../../core/mutation/prepare-text-replacement.js";
 import { mapObsidianHelpError, readObsidianHelp } from "./obsidian-help.js";
-import { REFERENCE_QUERY_TOOL_NAME, registerReferenceQuery, type ReferenceQueryUseCase } from "./reference-query.js";
+import { REFERENCE_QUERY_TOOL_NAME, registerReferenceQuery, type ReferenceQueryUseCase, type OutgoingQueryUseCase } from "./reference-query.js";
 
 export const MCP_SERVER_NAME = "obsidian-server-mcp";
 export const MCP_SERVER_VERSION = "0.2.0";
@@ -48,7 +53,8 @@ const versionGuard = z.string().length(16).regex(/^[0-9a-f]{16}$/u);
 const mutationPreconditions = { ifMatch: version.optional(), ifMatchGuard: versionGuard.optional() };
 const hasMutationPrecondition = (input: { ifMatch?: string | undefined; ifMatchGuard?: string | undefined }) =>
   input.ifMatch !== undefined || input.ifMatchGuard !== undefined;
-const maxBytes = z.number().int().min(0).max(MAX_VAULT_DOCUMENT_BYTES).optional();
+const maxBytes = z.number().int().min(0).max(MAX_VAULT_DOCUMENT_BYTES).optional()
+  .describe("Byte limit for the entire source file, even for a small target. Omit for 4 MiB. Maximum 64 MiB. Zero permits only empty files.");
 const scanShape = {
   maxEntries: z.number().int().min(1).max(MAX_SEARCH_QUERY_ENTRIES).optional()
     .describe("Optional scanned-entry cap; omit for defaults."),
@@ -60,19 +66,38 @@ const scanShape = {
     .describe("Optional scanned-byte cap, not response size; omit for defaults."),
 };
 const headingTree: z.ZodType<Record<string, unknown>> = z.lazy(() => z.record(z.string(), headingTree));
-const readOutput = z.union([
+const fullReadOutput = z.union([
   z.object({ path: z.string(), version, versionGuard, content: z.string(), tags: z.array(z.string()), frontmatter: z.record(z.string(), z.json()),
     stat: z.object({ ctime: z.number().finite(), mtime: z.number().finite(), size: z.number().int().nonnegative() }).strict() }).strict(),
   z.object({ path: z.string(), version, versionGuard, result: z.json() }).strict(),
 ]);
 const readInput = z.object({ path: z.string(), maxBytes,
+  startLine: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional()
+    .describe("Optional first source line, starting at 1. Cannot be combined with a semantic target."),
+  endLine: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional()
+    .describe("Inclusive last source line; defaults to startLine. Requires startLine; out-of-range lines fail."),
   targetType: z.enum(["heading", "block", "frontmatter"]).optional(),
   target: z.union([z.array(z.string()), z.string()]).optional()
     .describe('Pair with targetType. Heading: exact full map path array, or a unique heading label as string; block: ID without ^; property: key.'),
   scope: z.enum(["content", "marker", "markerAndContent"]).optional()
     .describe("Requires a target; defaults to content.") }).strict();
 
+const linkInput = readInput.extend({
+  path: readInput.shape.path.optional(),
+  link: z.string().min(1).max(MAX_REFERENCE_LENGTH).optional().describe("One [[note]], [[folder/note#heading|label]] or [[note#^block]]. Use instead of path."),
+  sourcePath: z.string().optional().describe("Referring note path for [[#heading]] or [[./note]]."),
+}).refine(args => args.link === undefined
+  ? args.path !== undefined && args.sourcePath === undefined
+  : args.path === undefined && args.target === undefined && args.targetType === undefined &&
+    args.startLine === undefined && args.endLine === undefined,
+  { message: "Supply path or link. Omit path, line ranges and target fields for a link. Use sourcePath only with link." })
+  .meta({ oneOf: [
+    { required: ["path"], not: { anyOf: [{ required: ["link"] }, { required: ["sourcePath"] }] } },
+    { required: ["link"], not: { anyOf: ["path", "target", "targetType", "startLine", "endLine"].map(key => ({ required: [key] })) } },
+  ] });
+
 export type VaultReadUseCase = (path: string, options?: ReadVaultNoteOptions) => Promise<VaultNoteReadResult>;
+export type VaultLinkReadUseCase = (link: string, options?: ReadVaultLinkOptions) => Promise<VaultNoteReadResult>;
 export type VaultListUseCase = (path?: string, options?: ListVaultEntriesOptions) => Promise<{ readonly files: readonly string[] }>;
 export type VaultDocumentMapUseCase = (path: string, options?: GetVaultDocumentMapOptions) => Promise<VaultDocumentMapResult>;
 export type SearchQueryUseCase = (query: unknown, options?: SearchVaultQueryOptions) => Promise<readonly SearchVaultQueryResultEntry[]>;
@@ -81,15 +106,36 @@ export interface VaultMcpServerDependencies {
   readonly getDocumentMap: VaultDocumentMapUseCase;
   readonly listEntries: VaultListUseCase;
   readonly readDocument: VaultReadUseCase;
+  readonly readLink?: VaultLinkReadUseCase;
   readonly searchQuery: SearchQueryUseCase;
   readonly tagList: TagListUseCase;
   readonly referenceQuery?: ReferenceQueryUseCase;
+  readonly outgoingQuery?: OutgoingQueryUseCase;
   /** Mutations use the shared core store and deployment filesystem permissions. */
   readonly mutations?: VaultMutationStore;
   readonly readBinary?: VaultBinaryReadUseCase;
   readonly createBinaryLink?: VaultBinaryLinkProvider;
 }
+/** Tool registration supplied only to trusted embedding code. */
+export type RegisterVaultTool = <I extends z.ZodRawShape>(
+  name: string, description: string, input: z.ZodObject<I>, output: z.ZodType,
+  run: (args: z.infer<z.ZodObject<I>>) => Promise<unknown>, mapError: (error: unknown) => CallToolResult,
+  mutation?: { readonly destructive: boolean; readonly idempotent: boolean },
+  textOnly?: boolean, present?: (result: unknown) => CallToolResult,
+) => void;
+
+export interface VaultHostExtensions {
+  readonly registerTools?: (register: RegisterVaultTool, presentText?: (result: { content: string }) => CallToolResult) => void;
+  readonly guideTitles?: Readonly<Record<string, string>>;
+  readonly help?: (topic: string, defaultText: () => string) => string;
+  /** Called only after publication. Failure cannot turn a saved file into a failed write. */
+  readonly writeNotice?: (path: VaultMutationResult["path"]) => string | undefined;
+}
+
 export interface VaultMcpServerOptions {
+  readonly extensions?: VaultHostExtensions;
+  /** Legacy exposes the original tokens and requires explicit text write guards. */
+  readonly versionMode?: "managed" | "legacy";
   /** Opt-in text-only reading; shares the existing reader and authorization boundary. */
   readonly enableTextRead?: boolean;
   /** Present tool results as text, with raw read bodies and native attachment blocks. */
@@ -117,10 +163,24 @@ function semanticError(error: unknown, toolName: string, targetType?: unknown, t
 export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, options: VaultMcpServerOptions = {}): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION });
   const textProfile = options.toolProfile === "text";
+  const { extensions } = options;
+  const writeNotice = extensions?.writeNotice;
+  const managed = options.versionMode !== "legacy";
+  // A request-scoped HTTP host may supply a persistent per-grant store. A
+  // shared base store never implicitly shares a read across MCP instances.
+  const base = dependencies.mutations;
+  if (!managed && base?.managed) throw new Error("Legacy mode requires an explicit-guard store");
+  const mutations = managed && base && !base.managed ? base.forConnection() : base;
+  const tracking = managed ? { rememberBinary: (path: string, version: ReturnType<typeof parseContentVersion>) =>
+    mutations?.rememberRead(path, version) } : undefined;
+  const outputVersions = managed ? { version: version.optional(), versionGuard: versionGuard.optional() } : { version, versionGuard };
+  const readOutput = managed ? z.union([fullReadOutput.options[0].extend(outputVersions),
+    fullReadOutput.options[1].extend(outputVersions)]) : fullReadOutput;
   const helpToolNames: string[] = [];
-  const helpOptions = { toolNames: helpToolNames, textProfile, legacyTextRead: options.enableTextRead === true };
+  const guideTitles = extensions?.guideTitles ?? {};
+  const helpOptions = { toolNames: helpToolNames, textProfile, legacyTextRead: options.enableTextRead === true, managed, guideTitles };
   if (dependencies.referenceQuery) {
-    registerReferenceQuery(server, dependencies.referenceQuery, textProfile);
+    registerReferenceQuery(server, dependencies.referenceQuery, textProfile, tracking, dependencies.outgoingQuery);
     helpToolNames.push(REFERENCE_QUERY_TOOL_NAME);
   }
   function register<I extends z.ZodRawShape>(name: string, description: string, input: z.ZodObject<I>, output: z.ZodType,
@@ -128,12 +188,31 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
     mutation?: { readonly destructive: boolean; readonly idempotent: boolean }, textOnly = textProfile,
     present?: (result: unknown, args: z.infer<z.ZodObject<I>>) => CallToolResult): void {
     helpToolNames.push(name);
-    server.registerTool(name, { description, inputSchema: input, ...(textOnly ? {} : { outputSchema: output }),
+    const write = managed && Object.hasOwn(input.shape, "ifMatch");
+    const versioned = managed && (write || name === VAULT_READ_TOOL_NAME || name === VAULT_READ_TEXT_TOOL_NAME || name === VAULT_GET_DOCUMENT_MAP_TOOL_NAME ||
+      name === VAULT_GET_DOCUMENT_MAP_TEXT_TOOL_NAME || name === SEARCH_QUERY_TOOL_NAME || name === SEARCH_QUERY_TEXT_TOOL_NAME);
+    const schema = versioned ? everydayInput(input) : input;
+    server.registerTool(name, { description, inputSchema: schema, ...(textOnly ? {} : { outputSchema: output }),
       annotations: { readOnlyHint: mutation === undefined, destructiveHint: mutation?.destructive ?? false,
         idempotentHint: mutation?.idempotent ?? true, openWorldHint: false } },
-      async (args): Promise<CallToolResult> => {
+      async (args: unknown): Promise<CallToolResult> => {
         try {
-          const result = await run(args as z.infer<z.ZodObject<I>>);
+          const { includeVersion, ...request } = args as Record<string, unknown>;
+          const raw = await run(request as z.infer<z.ZodObject<I>>);
+          const result = versioned && includeVersion !== true ? withoutVersions(raw) : raw;
+          if (writeNotice && name === VAULT_WRITE_TOOL_NAME) {
+            // The file is already saved. Validate before the SDK checks the standard
+            // response, and keep the original receipt if presentation fails.
+            try {
+              const saved = result as Pick<VaultMutationResult, "path">;
+              const notice = writeNotice(saved.path);
+              if (notice) {
+                const checked = output.parse({ ...saved, notice });
+                return textOnly ? { content: [{ type: "text", text: JSON.stringify(checked) }] }
+                  : { content: [], structuredContent: checked as CallToolResult["structuredContent"] };
+              }
+            } catch { /* Fall through to the unchanged successful result. */ }
+          }
           // Keep output validation even though the compatibility tool advertises no output schema.
           if (textOnly) {
             const validated = output.parse(result);
@@ -142,13 +221,23 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
           }
           return { content: [], structuredContent: result as CallToolResult["structuredContent"] };
         } catch (error) {
+          if (write) {
+            const values = args as Record<string, unknown>;
+            const conflict = managedMutationError(error, values, textProfile);
+            if (conflict) return conflict;
+          }
           return semanticError(error, name, (args as { targetType?: unknown }).targetType, textProfile) ?? mapError(error, args as z.infer<z.ZodObject<I>>);
         }
       });
   }
-  register(OBSIDIAN_HELP_TOOL_NAME, "Usage manual; omit topic for the topic index.",
-    z.object({ topic: z.string().optional() }).strict(), z.object({ text: z.string() }).strict(),
-    async ({topic}) => readObsidianHelp(topic, helpOptions),
+  const extraGuides = Object.keys(guideTitles);
+  register(OBSIDIAN_HELP_TOOL_NAME, "Get a guide or tool manual. Omit topic for the index." +
+    (extraGuides.length ? " Additional guides: " + extraGuides.join(", ") + "." : ""),
+    z.object({ topic: z.string().optional().describe("Exact guide topic or tool name.") }).strict(), z.object({ text: z.string() }).strict(),
+    async ({topic}) => {
+      const manual = () => readObsidianHelp(topic, helpOptions).text;
+      return { text: topic && extensions?.help ? extensions.help(topic, manual) : manual() };
+    },
     error => mapObsidianHelpError(error, helpOptions));
   const listInput = z.object({ path: z.string().optional(),
     maxEntries: z.number().int().min(1).max(MAX_VAULT_LIST_ENTRIES).optional() }).strict();
@@ -162,31 +251,64 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
     register(VAULT_LIST_TEXT_TOOL_NAME, "List a Vault directory as text-only JSON. Same inputs, path rules and entry limits as vault_list; directory names end in /. Overflow errors, never truncation.",
       listInput, listOutput, runList, mapVaultListToolError, undefined, true);
   }
-  const runRead = ({path, ...readOptions}: z.infer<typeof readInput>) =>
-    dependencies.readDocument(path, defined(readOptions) as ReadVaultNoteOptions);
+  const readSchema = dependencies.readLink ? linkInput : readInput;
+  const runRead = async ({path, link, sourcePath, ...readOptions}: z.infer<typeof linkInput>) => {
+    if (link !== undefined && dependencies.readLink) {
+      let result: VaultNoteReadResult;
+      try { result = await dependencies.readLink(link, defined({ ...readOptions, sourcePath }) as ReadVaultLinkOptions); }
+      catch (error) {
+        if (managed && error instanceof VaultDocumentNotFoundError) mutations?.forgetMissing(error.inputPath);
+        throw error;
+      }
+      const note = fullReadOutput.parse(result);
+      if (managed && "content" in note) mutations?.rememberRead(note.path, parseContentVersion(note.version));
+      return note;
+    }
+    if (path === undefined) throw new VaultSemanticError("invalid_link", "Specify a path or a supported link.");
+    const track = managed && readOptions.targetType === undefined &&
+      readOptions.startLine === undefined && readOptions.endLine === undefined ? mutations : undefined;
+    let note: VaultNoteReadResult;
+    try { note = await dependencies.readDocument(path, defined(readOptions) as ReadVaultNoteOptions); }
+    catch (error) {
+      if (error instanceof VaultDocumentNotFoundError && error.inputPath === path) track?.forgetMissing(path);
+      throw error;
+    }
+    if (track) {
+      const checked = fullReadOutput.parse(note);
+      if (!("content" in checked) || checked.path !== path) throw new Error("Unexpected whole-file read result");
+      track.rememberRead(path, parseContentVersion(checked.version));
+    }
+    return note;
+  };
+  const linkHint = dependencies.readLink ? " Pass one [[note#heading]] as link instead of path to follow it." : "";
+  const managedRead = "Read a whole note, a semantic target or an inclusive startLine/endLine range. Only a whole-file read records review on this connection for file replacement, moves and deletion." + linkHint;
   if (!textProfile) {
-    register(VAULT_READ_TOOL_NAME, "Read a Vault text file or target with version and versionGuard. Heading arrays are exact vault_get_document_map paths; a string label must be unique in the document. Targeted heading levels are relative. No link graph.",
-      readInput, readOutput, runRead, mapVaultReadToolError);
+    register<typeof readInput.shape | typeof linkInput.shape>(VAULT_READ_TOOL_NAME, managed
+      ? managedRead
+      : "Read a Vault text file, semantic target or inclusive startLine/endLine range with version and versionGuard. Heading arrays are exact vault_get_document_map paths; a string label must be unique in the document. Targeted heading levels are relative." + (linkHint || " No link graph."),
+      readSchema, readOutput, runRead, mapVaultReadToolError);
   }
   if (textProfile || options.enableTextRead === true) {
-    register(VAULT_READ_TEXT_TOOL_NAME, textProfile
-      ? "Read a Vault text file or target. Full-file and heading/block reads return two text blocks: metadata JSON with textField naming content/result, then unchanged reader text. Frontmatter stays typed JSON. Heading arrays are exact vault_get_document_map_text paths; a string label must be unique. Same limits and versions. Targeted heading levels are relative; copy replacement text from a full-file read."
-      : "Read a Vault text file or target as text-only JSON. Same inputs, limits and versions as vault_read. Heading arrays are exact vault_get_document_map paths; a string label must be unique. Targeted heading levels are relative.",
-      readInput, readOutput, runRead, mapVaultReadToolError, undefined, true,
+    register<typeof readInput.shape | typeof linkInput.shape>(VAULT_READ_TEXT_TOOL_NAME, managed ? (textProfile
+      ? managedRead + " Returns metadata JSON then reader text. Frontmatter targets stay typed JSON."
+      : managedRead + " Returns one JSON text block.") : textProfile
+      ? "Read a Vault text file, semantic target or inclusive startLine/endLine range. Full-file, line-range and heading/block reads return two text blocks: metadata JSON with textField naming content/result, then unchanged reader text. Frontmatter stays typed JSON. Heading arrays are exact vault_get_document_map_text paths; a string label must be unique. Same limits and versions. Targeted heading levels are relative; copy replacement text from a full-file or line read."
+      : "Read a Vault text file, semantic target or inclusive startLine/endLine range as text-only JSON. Same inputs, limits and versions as vault_read. Heading arrays are exact vault_get_document_map paths; a string label must be unique. Targeted heading levels are relative.",
+      readSchema, readOutput, runRead, mapVaultReadToolError, undefined, true,
       textProfile ? (result, args) => presentReadText(result as z.infer<typeof readOutput>, args.targetType) : undefined);
   }
   const documentMapInput = z.object({ path: z.string(), maxBytes,
     maxHeadings: z.number().int().min(1).max(MAX_DOCUMENT_MAP_HEADINGS).optional() }).strict();
-  const documentMapOutput = z.object({ path: z.string(), version, versionGuard, headings: headingTree,
+  const documentMapOutput = z.object({ path: z.string(), ...outputVersions, headings: headingTree,
     blocks: z.array(z.string()), frontmatterFields: z.array(z.string()) }).strict();
   const runDocumentMap = ({path, ...mapOptions}: z.infer<typeof documentMapInput>) =>
     dependencies.getDocumentMap(path, defined(mapOptions) as GetVaultDocumentMapOptions);
   const mapDocumentMapError = (error: unknown, args: z.infer<typeof documentMapInput>) => mapVaultDocumentMapToolError(error, args.path);
   if (!textProfile) {
-    register(VAULT_GET_DOCUMENT_MAP_TOOL_NAME, "Get heading paths, block IDs, property names, version and versionGuard. Copy returned keys unchanged for targeted reads/patches.",
+    register(VAULT_GET_DOCUMENT_MAP_TOOL_NAME, managed ? "Get heading paths, block IDs and property names. Use exact keys for targeted reads and patches." : "Get heading paths, block IDs, property names, version and versionGuard. Copy returned keys unchanged for targeted reads/patches.",
       documentMapInput, documentMapOutput, runDocumentMap, mapDocumentMapError);
   } else {
-    register(VAULT_GET_DOCUMENT_MAP_TEXT_TOOL_NAME, "Get heading paths, block IDs, property names, version and versionGuard as text-only JSON. Same inputs and limits as vault_get_document_map. Copy returned keys unchanged for targeted reads/patches.",
+    register(VAULT_GET_DOCUMENT_MAP_TEXT_TOOL_NAME, managed ? "Get heading paths, block IDs and property names as text-only JSON. Copy exact keys for targeted reads and patches." : "Get heading paths, block IDs, property names, version and versionGuard as text-only JSON. Same inputs and limits as vault_get_document_map. Copy returned keys unchanged for targeted reads/patches.",
       documentMapInput, documentMapOutput, runDocumentMap, mapDocumentMapError, undefined, true);
   }
   const searchInput = z.object({ ...scanShape, query: z.record(z.string(), z.json()),
@@ -194,14 +316,24 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
       .describe('Optional scan scope; omit for a recursive whole-Vault scan. directory "" is root; recursive=false scans only direct child files.'),
     maxResults: z.number().int().min(1).max(MAX_SEARCH_QUERY_RESULTS).optional()
       .describe("Optional match cap, not truncation; omit for defaults.") }).strict();
-  const searchOutput = z.object({ results: z.array(z.object({ filename: z.string(), version, versionGuard, result: z.json() }).strict()) }).strict();
+  const matchLine = z.object({
+    line: z.number().int().positive(), text: z.string().min(1).max(MAX_MATCH_TEXT_LENGTH),
+    truncated: z.literal(true).optional(),
+  }).strict();
+  const searchOutput = z.object({ results: z.array(z.object({
+    filename: z.string(), ...outputVersions, result: z.json(),
+    matches: z.array(matchLine).min(1).max(MAX_MATCH_LINES).optional(),
+    moreLines: z.literal(true).optional(),
+  }).strict()) }).strict();
   const runSearch = async ({query, ...searchOptions}: z.infer<typeof searchInput>) =>
     ({ results: await dependencies.searchQuery(query, defined(searchOptions) as SearchVaultQueryOptions) });
+  const searchDescription = 'JsonLogic over path, content, tags, frontmatter and stat. Only scope narrows the scan. Path/glob predicates filter results. ' +
+    'Truthy results for {"query":{"in":["word",{"var":"content"}]}} may include excerpts with line numbers from up to three body lines per note. Overflow fails the query.';
   if (!textProfile) {
-    register(SEARCH_QUERY_TOOL_NAME, "Query Markdown with JsonLogic over path, content, tags, frontmatter and stat. Returns truthy values. Only scope limits the scan; query path/glob conditions only filter results. Overflow errors, never truncation. No link graph.",
+    register(SEARCH_QUERY_TOOL_NAME, "Query Markdown with " + searchDescription,
       searchInput, searchOutput, runSearch, mapSearchQueryToolError);
   } else {
-    register(SEARCH_QUERY_TEXT_TOOL_NAME, "Query Markdown as text-only JSON. Same inputs, truthy results, scope and scan/output limits as search_query. Overflow errors, never truncation. No link graph.",
+    register(SEARCH_QUERY_TEXT_TOOL_NAME, "Query Markdown as text-only JSON. " + searchDescription,
       searchInput, searchOutput, runSearch, mapSearchQueryToolError, undefined, true);
   }
   register(TAG_LIST_TOOL_NAME, "List tags and parent tags with per-file counts; names omit #. Scan/result limits fail explicitly. Inline recognition may differ from Obsidian Desktop.",
@@ -209,62 +341,72 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
       .describe("Optional unique-tag cap including parents; omit for defaults.") }).strict(),
     z.object({ tags: z.array(z.object({ name: z.string(), count: z.number().int().positive() }).strict()) }).strict(),
     (options) => dependencies.tagList(defined(options) as ListVaultTagsOptions), mapTagListToolError);
-  const mutations = dependencies.mutations;
   if (mutations) {
-    const mutationOutput = z.object({ message: z.literal("OK"), path: z.string(), version, versionGuard,
+    const checkGuard = (input: Parameters<typeof hasMutationPrecondition>[0]) => managed || hasMutationPrecondition(input);
+    const mutationOutput = z.object({ message: z.literal("OK"), path: z.string(), ...outputVersions,
       beforeSizeBytes: z.number().int().nonnegative(), sizeBytes: z.number().int().nonnegative(), created: z.boolean(),
       warnings: z.array(z.object({ code: z.enum(["heading-depth-overflow", "temporary_cleanup_failed"]), message: z.string() }).strict()).optional(),
     }).strict();
+    const writeOutput = writeNotice ? mutationOutput.extend({ notice: z.string().optional() }) : mutationOutput;
     const textInput = z.object({ path: z.string(), content: z.string().max(MAX_VAULT_DOCUMENT_BYTES), ...mutationPreconditions }).strict();
-    register(VAULT_WRITE_TOOL_NAME, "Create or replace UTF-8 text. Existing files require ifMatch or ifMatchGuard (copy versionGuard). Creates parents. Binary/NUL refused; no automatic retry.",
-      textInput, mutationOutput,
+    register(VAULT_WRITE_TOOL_NAME, managed ? "Create a UTF-8 file or replace one after reading it in full on this connection. Creates parents. Review any conflict before saving."
+      : "Create or replace UTF-8 text. Existing files require ifMatch or ifMatchGuard (copy versionGuard). Creates parents. Binary/NUL refused; no automatic retry.",
+      textInput, writeOutput,
       ({ path, content, ...preconditions }) => mutations.write(path, content, defined(preconditions)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: true });
-    register(VAULT_APPEND_TOOL_NAME, "Append UTF-8 text; creates missing files. Existing files require ifMatch or ifMatchGuard (copy versionGuard); missing final LF is added first. Binary/NUL refused; no automatic retry.",
+    register(VAULT_APPEND_TOOL_NAME, managed ? "Append to the current UTF-8 text without a prior read. Creates missing files and adds a missing final LF before the new text."
+      : "Append UTF-8 text; creates missing files. Existing files require ifMatch or ifMatchGuard (copy versionGuard); missing final LF is added first. Binary/NUL refused; no automatic retry.",
       textInput, mutationOutput,
       ({ path, content, ...preconditions }) => mutations.append(path, content, defined(preconditions)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: false, idempotent: false });
-    register(VAULT_REPLACE_TEXT_TOOL_NAME, `Replace one unique, case-sensitive literal match in an existing UTF-8 file. Copy exact oldText from a whole-file ${textProfile ? VAULT_READ_TEXT_TOOL_NAME : VAULT_READ_TOOL_NAME}; copy version as ifMatch or versionGuard as ifMatchGuard. Empty newText deletes. No automatic retry.`,
+    register(VAULT_REPLACE_TEXT_TOOL_NAME, managed ? "Replace one unique, case-sensitive literal in the current UTF-8 file. Empty newText deletes. On no match, check details.difference if present and reread the line with startLine."
+      : `Replace one unique, case-sensitive literal match in an existing UTF-8 file. Copy exact oldText from a whole-file ${textProfile ? VAULT_READ_TEXT_TOOL_NAME : VAULT_READ_TOOL_NAME} or a source line read. Copy version as ifMatch or versionGuard as ifMatchGuard. Empty newText deletes. Difference hints never trigger a retry.`,
       z.object({ path: z.string(), oldText: z.string().max(MAX_TEXT_REPLACEMENT_INPUT_BYTES),
         newText: z.string().max(MAX_TEXT_REPLACEMENT_INPUT_BYTES), ...mutationPreconditions }).strict()
-        .refine(hasMutationPrecondition, { message: "Requires ifMatch or ifMatchGuard" }),
+        .refine(checkGuard, { message: "Requires ifMatch or ifMatchGuard" }),
       mutationOutput.extend({ replacementCount: z.literal(1) }).strict(),
       ({ path, oldText, newText, ...preconditions }) => mutations.replaceText(path, oldText, newText, defined(preconditions)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: false });
     const headingAddress = z.array(z.string()).nullable();
     const siblingAddress = z.array(z.string()).min(1);
-    register(VAULT_INSERT_HEADING_TOOL_NAME, "Insert a heading subtree under an exact parent at first/last or before/after a direct child. Server sets its level; body # is its child, ## its grandchild. Only true heading markers are re-levelled. Rejects H6 overflow, duplicate siblings and changes to existing structure. Returns canonical headingPath and actual headingLevel with the saved version. Requires ifMatch or ifMatchGuard; no retry.",
+    register(VAULT_INSERT_HEADING_TOOL_NAME, "Insert a heading under an exact parent at first/last or before/after a direct child. Returns headingPath and headingLevel." +
+      (managed ? "" : " Requires ifMatch or ifMatchGuard."),
       z.object({ path: z.string(), parent: headingAddress.describe("Exact full map path of the parent heading; null or [] inserts a top-level H1 at document root."),
         place: z.union([z.enum(["first", "last"]), z.object({ before: siblingAddress }).strict(), z.object({ after: siblingAddress }).strict()]),
-        title: z.string().min(1).max(MAX_VAULT_DOCUMENT_BYTES), body: z.string().max(MAX_VAULT_DOCUMENT_BYTES),
-        ...mutationPreconditions }).strict().refine(hasMutationPrecondition, { message: "Requires ifMatch or ifMatchGuard" }),
+        title: z.string().min(1).max(MAX_VAULT_DOCUMENT_BYTES), body: z.string().max(MAX_VAULT_DOCUMENT_BYTES)
+          .describe("Markdown below the new heading. # starts a child of the newly inserted heading and ## starts its grandchild."),
+        ...mutationPreconditions }).strict().refine(checkGuard, { message: "Requires ifMatch or ifMatchGuard" }),
       mutationOutput.extend({ headingPath: z.array(z.string()).min(1), headingLevel: z.number().int().min(1).max(6) }),
       ({ path, ...instruction }) => mutations.insertHeading(path, defined(instruction)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: false, idempotent: false });
-    register(VAULT_PATCH_TOOL_NAME, "Patch a heading/block/property with ifMatch or ifMatchGuard (copy versionGuard) from a read/map. Copy map keys unchanged. Heading content without within: # is one level below the target for content (default), or the target's actual parent for markerAndContent prepend/append. No automatic retry.",
+    register(VAULT_PATCH_TOOL_NAME, managed ? "Patch a heading by full path, a block by ID or a property by key. First read the current file in full on this connection. Only pure heading/block append or prepend with no within can skip that read."
+      : "Patch a heading, block or property by exact map key. Supply ifMatch or ifMatchGuard from a read or map. No automatic retry.",
       z.object({ path: z.string(), targetType: z.enum(["heading", "block", "frontmatter"]),
         target: z.union([headingAddress, z.string()])
-          .describe("Heading: exact full path array or null for root; JSON-encoded paths supported. Unique-label shorthand is read-only. Block: ID without ^; frontmatter: key."),
-        within: z.number().int().optional(),
+          .describe("Use an exact heading path array (null or [] for root), a block ID without ^ or a property key. JSON-encoded path arrays work. A unique heading label alone works only for reads."),
+        within: z.number().int().optional().describe("Direct body block index under a heading, starting at zero. Negative indexes count from the end."),
         operation: z.enum(["replace", "prepend", "append", "delete"]),
-        scope: z.enum(["content", "marker", "markerAndContent", "parent"]).optional(),
+        scope: z.enum(["content", "marker", "markerAndContent", "parent"]).optional()
+          .describe("For headings, omit within to use relative levels. In content (default), # is one level below the target. In markerAndContent, # is one level below its actual parent."),
         content: z.string().max(MAX_VAULT_DOCUMENT_BYTES).optional(),
-        value: z.json().optional(),
+        value: z.json().optional().describe("Typed JSON for a frontmatter value. Use content to rename a key."),
         destination: z.object({ parent: headingAddress, place: z.union([z.enum(["first", "last"]),
           z.object({ before: headingAddress }).strict(), z.object({ after: headingAddress }).strict()]) }).strict().optional()
           .describe("Heading move only: operation=replace, scope=parent; omit content."),
         ...mutationPreconditions, createTargetIfMissing: z.boolean().optional(), rejectIfContentPreexists: z.boolean().optional(),
         allowSubtreeReplacement: z.boolean().optional()
-          .describe("Explicitly allow heading content/whole-section replace to remove child sections; the version precondition still applies."),
-      }).strict().refine(hasMutationPrecondition, { message: "Requires ifMatch or ifMatchGuard" }), mutationOutput,
+          .describe("Explicitly allow heading content or whole-section replacement to remove child sections."),
+      }).strict().refine(checkGuard, { message: "Requires ifMatch or ifMatchGuard" }), mutationOutput,
       ({ path, ...instruction }) => mutations.patch(path, defined(instruction)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: false });
-    register(VAULT_MOVE_TOOL_NAME, "Move a file; no link/history updates. Creates parents; trailing / retains filename. Overwrite requires allowOverwrite. ifMatch or ifMatchGuard (copy versionGuard) checks source only. No retry or cross-filesystem fallback.",
+    register(VAULT_MOVE_TOOL_NAME, managed ? "Read the source in full before moving. To replace a destination, read it in full too and set allowOverwrite. A trailing / keeps the filename. Does not update links."
+      : "Move a file; no link/history updates. Creates parents; trailing / retains filename. Overwrite requires allowOverwrite. ifMatch or ifMatchGuard (copy versionGuard) checks source only. No retry or cross-filesystem fallback.",
       z.object({ path: z.string(), destination: z.string(), allowOverwrite: z.boolean().optional(), ...mutationPreconditions }).strict(),
       z.object({ message: z.literal("OK"), oldPath: z.string(), newPath: z.string() }).strict(),
       ({ path, destination, ...options }) => mutations.move(path, destination, defined(options)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: false });
-    register(VAULT_DELETE_TOOL_NAME, "Delete a file to recoverable Vault .trash; permanent=true is irreversible. ifMatch or ifMatchGuard (copy versionGuard) checks source. No automatic retry or permanent fallback.",
+    register(VAULT_DELETE_TOOL_NAME, managed ? "Read the file in full before deleting. Defaults to Vault .trash. permanent=true bypasses trash. A separate backup is retained for 30 days in either case."
+      : "Delete a file to recoverable Vault .trash; permanent=true is irreversible. ifMatch or ifMatchGuard (copy versionGuard) checks source. No automatic retry or permanent fallback.",
       z.object({ path: z.string(), permanent: z.boolean().optional(), ...mutationPreconditions }).strict(),
       z.discriminatedUnion("permanent", [
         z.object({ message: z.literal("OK"), path: z.string(), permanent: z.literal(false), trashPath: z.string() }).strict(),
@@ -274,21 +416,29 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: false });
   }
   if (dependencies.readBinary) {
-    registerVaultBinaryTool(server, dependencies.readBinary, dependencies.createBinaryLink, textProfile);
+    registerVaultBinaryTool(server, dependencies.readBinary, dependencies.createBinaryLink, textProfile, tracking);
     helpToolNames.push(VAULT_READ_BINARY_TOOL_NAME);
+  }
+  extensions?.registerTools?.(register, textProfile ? presentContentText : undefined);
+  if (managed && mutations && !base?.managed) {
+    const stop = mutations.startBackupMaintenance();
+    const onclose = server.server.onclose;
+    server.server.onclose = () => { stop(); onclose?.(); };
   }
   return server;
 }
 
-function presentReadText(result: z.infer<typeof readOutput>, targetType?: string): CallToolResult {
-  if ("content" in result) {
-    const { content, ...metadata } = result;
-    return { content: [
-      { type: "text", text: JSON.stringify({ ...metadata, textField: "content" }) },
-      { type: "text", text: content },
-    ] };
-  }
-  if ((targetType === "heading" || targetType === "block") && typeof result.result === "string") {
+// The caller has already filtered and validated the visible content.
+function presentContentText({ content, ...metadata }: { content: string }): CallToolResult {
+  return { content: [
+    { type: "text", text: JSON.stringify({ ...metadata, textField: "content" }) },
+    { type: "text", text: content },
+  ] };
+}
+
+function presentReadText(result: { content: string } | { result: unknown }, targetType?: string): CallToolResult {
+  if ("content" in result) return presentContentText(result);
+  if (targetType !== "frontmatter" && typeof result.result === "string") {
     const { result: body, ...metadata } = result;
     return { content: [
       { type: "text", text: JSON.stringify({ ...metadata, textField: "result" }) },

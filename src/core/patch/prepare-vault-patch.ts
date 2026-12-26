@@ -74,7 +74,7 @@ function protectHeadingSubtree(source: string, instruction: InstructionInput, al
   }
   if (Object.keys(children).length > 0) {
     throw new VaultSemanticError("subtree_confirmation_required",
-      "Heading replacement would remove child sections. To replace the whole subtree, set allowSubtreeReplacement: true with a fresh ifMatch or ifMatchGuard. To edit one body block, use within instead.");
+      "Heading replacement would remove child sections. To replace the whole subtree, review the current file and set allowSubtreeReplacement: true. To edit one body block, use within.");
   }
 }
 

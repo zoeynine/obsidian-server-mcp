@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { REFERENCE_QUERY_TOOL_NAME } from "../../src/transport/mcp/reference-query.js";
 import type { ReferenceQueryResult } from "../../src/core/reference/types.js";
+import type { OutgoingQueryResult } from "../../src/core/reference/outgoing.js";
 import { readToolError } from "./tool-error.js";
 
 const tool = REFERENCE_QUERY_TOOL_NAME;
@@ -15,7 +16,7 @@ test("stock stdio executes the new reference tool against a disposable Vault", a
   const f = await binaryFixture(t);
   await writeFile(path.join(f.vault, "Note.md"), "# Title\n[[#Title]]\n");
   const transport = new StdioClientTransport({ command: process.execPath,
-    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VAULT_ROOT: f.vault }, stderr: "pipe" });
+    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VERSION_MODE: "legacy", OBSIDIAN_VAULT_ROOT: f.vault }, stderr: "pipe" });
   const client = new Client({ name: "reference-stdio-test", version: "1.0.0" });
   t.after(async () => { await client.close(); });
   await client.connect(transport);
@@ -23,6 +24,17 @@ test("stock stdio executes the new reference tool against a disposable Vault", a
   const response = await client.callTool({ name: tool, arguments: args });
   assert.notEqual(response.isError, true);
   assert.equal((response.structuredContent as unknown as ReferenceQueryResult).matches[0]!.raw, "[[#Title]]");
+  const outgoing = await client.callTool({ name: tool, arguments: { direction: "outgoing", source: { path: "Note.md" } } });
+  assert.notEqual(outgoing.isError, true);
+  const mentions = outgoing.structuredContent as unknown as OutgoingQueryResult;
+  assert.equal(mentions.source.path, "Note.md");
+  assert.deepEqual(mentions.links.map(link => link.raw), ["[[#Title]]"]);
+  assert.equal(Object.hasOwn(mentions, "matches"), false);
+  const follow = await client.callTool({ name: "vault_read", arguments: {
+    link: mentions.links[0]!.raw, sourcePath: mentions.source.path, scope: "marker",
+  } });
+  assert.notEqual(follow.isError, true);
+  assert.deepEqual(follow.structuredContent, { ...mentions.source, result: "Title" });
 });
 test("reference query adds a strictly typed read-only tool alongside the fourteen-tool baseline", async t => {
   const old = await binaryClient(t);
@@ -52,7 +64,8 @@ test("reference wire rejects missing, malformed, oversized and unknown inputs be
   const { client } = await binaryClient(t, { referenceQuery: async () => { calls++; throw new Error("should not run"); } });
   for (const input of [{}, { target: args.target }, { ...args, scope: { directory: "" } },
     { ...args, scope: { directory: "", recursive: "true" } }, { ...args, target: { path: "x", extra: true } },
-    { ...args, extra: true }, { ...args, maxFiles: 10001 }, { ...args, maxOutputBytes: 0 }, { ...args, target: { path: "x", heading: [] } }]) {
+    { ...args, extra: true }, { ...args, maxFiles: 10001 }, { ...args, maxOutputBytes: 0 }, { ...args, target: { path: "x", heading: [] } },
+    { direction: "outgoing", source: { path: "Note.md" } }, { ...args, direction: "incoming" }]) {
     assert.equal((await client.callTool({ name: tool, arguments: input })).isError, true);
   }
   assert.equal(calls, 0);

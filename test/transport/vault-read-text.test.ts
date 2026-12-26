@@ -30,7 +30,7 @@ async function harness(t: TestContext, enableTextRead = true) {
     searchQuery: (query, options) => searchVaultQuery(sandbox, reader, query, options),
     tagList: options => listVaultTags(sandbox, reader, options),
     mutations,
-  }, enableTextRead ? { enableTextRead: true } : {}), { transport: serverTransport });
+  }, { enableTextRead, versionMode: "legacy" }), { transport: serverTransport });
   const client = new Client({ name: "text-read-test", version: "1.0.0" });
   t.after(async () => { try { await client.close(); } finally { await handle.close(); } });
   await client.connect(clientTransport);
@@ -65,6 +65,7 @@ test("text-read preserves real reader payloads, Unicode, CRLF, literal escapes a
   const { client } = await harness(t);
   const requests = [
     { path: "note.md" },
+    { path: "note.md", startLine: 4, endLine: 7 },
     { path: "note.md", targetType: "heading", target: ["中文"] },
     { path: "note.md", targetType: "frontmatter", target: "flag" },
   ];

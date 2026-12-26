@@ -4,6 +4,7 @@ import { requireJson } from "../document/note-json.js";
 import { InvalidVaultSearchQueryError, VaultSearchQueryBudgetExceededError, MAX_SEARCH_QUERY_AST_NODES, MAX_SEARCH_QUERY_DEPTH,
   MAX_SEARCH_QUERY_SERIALIZED_BYTES, MAX_SEARCH_QUERY_STRING_LENGTH } from "./search-vault-query.js";
 import { MAX_SEARCH_QUERY_OUTPUT_BYTES } from "./query-limits.js";
+import type { ContentMatches } from "./content-matches.js";
 
 const operators = new Set("== === != !== > >= < <= !! ! % in cat substr + * - / min max merge var missing missing_some if ?: and or map filter reduce all none some glob regexp".split(" "));
 const unavailable = new Set(["links", "backlinks", "unresolvedLinks"]);
@@ -42,6 +43,12 @@ export function validateQuery(query: unknown): void {
   walk(query, 1);
 }
 
+interface QueryEvaluation {
+  result: JsonValue;
+  bytes: number;
+  preview?: ContentMatches;
+}
+
 /** Evaluation is killable: regular expressions and nested collection operators
  * cannot monopolize the MCP event loop. One worker belongs to one invocation. */
 export class QueryEvaluator {
@@ -76,12 +83,12 @@ export class QueryEvaluator {
     // A scan can fail before its first evaluation. Keep startup rejection handled.
     void this.#ready.catch(() => {});
   }
-  async evaluate(note: NoteJson): Promise<{ result: JsonValue; bytes: number }> {
+  async evaluate(note: NoteJson, includePreview = true): Promise<QueryEvaluation> {
     await this.#ready;
     if (this.#failure) throw this.#failure;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => finish(new InvalidVaultSearchQueryError("evaluation_limit")), 2000);
-      const finish = (error?: Error, value?: { result: JsonValue; bytes: number }): void => {
+      const finish = (error?: Error, value?: QueryEvaluation): void => {
         clearTimeout(timeout);
         this.#worker.off("message", onMessage);
         this.#worker.off("error", onError);
@@ -90,7 +97,7 @@ export class QueryEvaluator {
         else resolve(value!);
       };
       const onError = (): void => finish(new InvalidVaultSearchQueryError("evaluation_failed"));
-      const onMessage = (message: { result: JsonValue; bytes: number; error?: string }): void => {
+      const onMessage = (message: QueryEvaluation & { error?: string }): void => {
         if (message.error === "result_limit") {
           finish(new VaultSearchQueryBudgetExceededError(
             "maxOutputBytes", MAX_SEARCH_QUERY_OUTPUT_BYTES, BigInt(message.bytes),
@@ -101,7 +108,8 @@ export class QueryEvaluator {
       this.#worker.once("message", onMessage);
       this.#worker.once("error", onError);
       this.#worker.once("exit", onError);
-      this.#worker.postMessage(note);
+      // Keep host controls outside the document visible to JsonLogic.
+      this.#worker.postMessage({ note, includePreview });
     });
   }
   async close(): Promise<void> {

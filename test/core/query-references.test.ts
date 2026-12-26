@@ -4,7 +4,8 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { queryReferences } from "../../src/core/reference/query-references.js";
 import { ReferenceQueryError, type ReferenceQueryInput } from "../../src/core/reference/types.js";
-import { computeContentVersion, readVaultDocument, VaultDocumentTooLargeError, VaultPathError } from "../../src/core/index.js";
+import { computeContentVersion, queryOutgoingReferences, readLinkedVaultNote, readVaultDocument,
+  VaultDocumentTooLargeError, VaultPathError, VaultPathSandbox, VaultSemanticError } from "../../src/core/index.js";
 import { binaryFixture } from "../helpers/binary-fixture.js";
 import { getVersionGuard } from "../../src/core/version/content-version.js";
 
@@ -20,6 +21,90 @@ async function fixture(t: TestContext, files: Record<string, string | Buffer>) {
     queryReferences(f.sandbox, read, { scope: root, target: { path: "Note.md" }, ...input }) };
 }
 const code = (wanted: string) => (error: unknown) => error instanceof ReferenceQueryError && error.code === wanted;
+const linkError = (wanted: string) => (error: unknown) => error instanceof VaultSemanticError && error.code === wanted;
+
+test("outgoing occurrences can be followed and matched back at both original positions", async t => {
+  const source = "refs/a.md", target = "docs/旅程.md";
+  const text = "\uFEFF# Notes\r\n[[docs/旅程#周二#回程|选项]]\r\n![[docs/旅程.md#周二#回程\\|再看]]\r\n";
+  const body = "# 旅程\n## 周一\n### 回程\nfirst\n## 周二\n### 回程\nsecond\n";
+  const f = await fixture(t, { [source]: text, [target]: body });
+  const out = await queryOutgoingReferences(f.sandbox, f.read, { direction: "outgoing", source: { path: source } });
+  assert.equal(out.links.length, 2);
+  const incoming = await f.query({ scope: { directory: "refs", recursive: false },
+    target: { path: target, heading: ["旅程", "周二", "回程"] } });
+  assert.deepEqual(incoming.matches.map(({ source: src, status, reason, destination, ...link }) => {
+    assert.deepEqual(src, out.source);
+    return link;
+  }), out.links);
+  for (const link of out.links) {
+    const reads: string[] = [];
+    const result = await readLinkedVaultNote(f.sandbox, async (p, o) => { reads.push(p); return f.read(p, o); },
+      link.raw, { sourcePath: source });
+    assert.deepEqual(reads, [target]);
+    assert.equal(result.path, target);
+    assert.equal(result.version, computeContentVersion(body));
+    assert.ok("result" in result && result.result === "second\n");
+  }
+});
+
+test("short links require unique visible names and a stable inventory, explicit links skip inventory", async t => {
+  const f = await fixture(t, { "docs/Note.md": "one", "hidden/Note.md": "protected", "docs/Note.txt": "other" });
+  const sandbox = await VaultPathSandbox.create(f.vault, { protectedPaths: ["hidden"] });
+  const read = (name: string) => readVaultDocument(sandbox, name);
+  const follow = (link: string) => readLinkedVaultNote(sandbox, read, link);
+  assert.equal((await follow("[[Note|Alias]]")).path, "docs/Note.md");
+  await assert.rejects(follow("[[Alias]]"), linkError("link_not_found"));
+  await mkdir(path.join(f.vault, "other"));
+  await assert.rejects(readLinkedVaultNote(sandbox, async name => {
+    const snapshot = await read(name);
+    await writeFile(path.join(f.vault, "other/Note.md"), "two");
+    return snapshot;
+  }, "[[Note.md]]"), linkError("link_inventory_incomplete"));
+  await assert.rejects(follow("[[Note]]"), (error: unknown) => {
+    assert.ok(error instanceof VaultSemanticError && error.code === "ambiguous_link");
+    assert.deepEqual(error.details?.["candidates"], ["docs/Note.md", "other/Note.md"]);
+    return true;
+  });
+  const explicit = await follow("[[other/Note]]");
+  assert.ok("content" in explicit && explicit.content === "two");
+  await assert.rejects(follow("[[hidden/Note]]"), VaultPathError);
+});
+
+test("linked anchors stay on one snapshot and never widen ambiguous or missing targets", async t => {
+  const p = "docs/Note.md";
+  const source = "# A\n## Repeat\none ^dup\n\n# B\n## Repeat\ntwo ^dup\n\n## Only\nlast\n";
+  const f = await fixture(t, { [p]: source });
+  for (const [anchor, expected] of [["Repeat", "ambiguous_link"], ["^dup", "ambiguous_link"],
+    ["Missing", "link_not_found"], ["^gone", "link_not_found"], ["", "invalid_link"], ["B##Only", "invalid_link"]] as const) {
+    await assert.rejects(readLinkedVaultNote(f.sandbox, f.read, "[[docs/Note#" + anchor + "]]"), linkError(expected));
+  }
+  let reads = 0;
+  const result = await readLinkedVaultNote(f.sandbox, async name => {
+    reads++;
+    const before = await f.read(name);
+    await writeFile(path.join(f.vault, name), "# B\n## Only\nupdated\n");
+    return before;
+  }, "[[#Only]]", { sourcePath: p });
+  assert.equal(reads, 1);
+  assert.equal(result.version, computeContentVersion(source));
+  assert.ok("result" in result && result.result === "last\n");
+});
+
+test("direct links reject malformed input, unsafe paths and implicit source selection before reading", async t => {
+  const f = await fixture(t, { "docs/Note.md": "private" });
+  await symlink(path.join(f.vault, "docs"), path.join(f.vault, "linked"), "junction");
+  let reads = 0;
+  for (const link of ["[[]]", "[[|alias]]", "[[./Note]]", "[[#Title]]", "see [[Note]]", "[[Note]][[Note]]",
+    "[[Note|[[other]]]]", "[[Note\n]]", "[[Note", "[[file.pdf]]", "[[https://example.test]]", "[[.obsidian/Note]]",
+    "[[/docs/Note]]", "[[D:/Note]]", "[[../Note]]", "[[docs/../Note]]", "[[linked/Note]]"]) {
+    await assert.rejects(readLinkedVaultNote(f.sandbox, async name => { reads++; return f.read(name); }, link),
+      (error: unknown) => error instanceof VaultSemanticError || error instanceof VaultPathError, link);
+  }
+  assert.equal(reads, 0);
+  for (const sourcePath of ["/abs.md", "../Note.md", ".obsidian/Note.md", "linked/Note.md"]) {
+    await assert.rejects(readLinkedVaultNote(f.sandbox, f.read, "[[#Heading]]", { sourcePath }), VaultPathError);
+  }
+});
 
 test("a reused filename inventory cannot turn a missing or non-directory source scope into empty success", async t => {
   const f = await fixture(t, { "Note.md": "# Note" });

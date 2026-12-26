@@ -7,7 +7,7 @@ import { computeContentVersion, getVersionGuard, InvalidContentVersionError, Ver
 import { VaultDocumentNotFoundError, VaultDocumentTooLargeError } from "../../src/core/file/read-vault-document.js";
 import { VaultTextError } from "../../src/core/file/text-policy.js";
 import { nativeMutationIO, type MutationIO } from "../../src/core/mutation/mutation-io.js";
-import { MAX_TEXT_REPLACEMENT_INPUT_BYTES } from "../../src/core/mutation/prepare-text-replacement.js";
+import { MAX_TEXT_REPLACEMENT_INPUT_BYTES, prepareTextReplacement } from "../../src/core/mutation/prepare-text-replacement.js";
 import { VaultMutationError, VaultMutationStore } from "../../src/core/mutation/vault-mutations.js";
 
 async function fixture(t: TestContext, options: { io?: MutationIO; maxBytes?: number } = {}) {
@@ -81,6 +81,47 @@ test("zero, repeated, overlapping, empty-old and unchanged requests reject witho
     assert.deepEqual(await readdir(f.vault), ["note.md"]);
   }
   assert.equal(writes, 0);
+});
+
+test("zero matches can locate one missing, extra or mistyped character without normalizing source text", () => {
+  const prefix = "\uFEFF---\r\ntags: []\n---\r\r\n| ";
+  for (const [actual, provided, column] of [
+    ["联01/联02", "联01/02", 7],
+    ["联01/联02", "联01/联联02", 8],
+    ["联01/🙂02", "联01/🙃02", 7],
+    ["联01/🙂02", "联01/02", 7],
+    ["联01/联02", "联01/🙂02", 7],
+    ["联01/\r\n联02", "联01/\n联02", 7],
+    ["联01/联02", "联01/联02x", 10],
+  ] as const) {
+    assert.throws(() => prepareTextReplacement("note.md", prefix + actual + "\n", provided, "new"), (e: unknown) => {
+      assert.ok(e instanceof VaultMutationError);
+      assert.equal(e.code, "text_not_found");
+      assert.deepEqual(e.details, { path: "note.md", matchCount: 0, difference: { line: 5, column, provided, actual } });
+      return true;
+    });
+  }
+});
+
+test("diagnostics decline ambiguous or weak evidence and never choose between exact matches", () => {
+  for (const [source, old, reason] of [
+    ["联01/联02\n联01/各02", "联01/02", /Several similar/u],
+    ["联01/联02\n联01/联02", "联01/02", /Several similar/u],
+    ["note", "n0te", /No reliable/u],
+    ["联01/联02", "联03/联04", /No reliable/u],
+    ["abc".repeat(500) + "abc def", "abcdef", /No reliable/u],
+    ["x".repeat(8200), "x".repeat(8192) + "y", /No reliable/u],
+  ] as const) {
+    assert.throws(() => prepareTextReplacement("note.md", source, old, "new"), (e: unknown) => {
+      assert.ok(e instanceof VaultMutationError);
+      assert.equal(e.code, "text_not_found");
+      assert.deepEqual(e.details, { path: "note.md", matchCount: 0 });
+      assert.match(e.message, reason);
+      return true;
+    });
+  }
+  const source = "联01/联02\n联01/02";
+  assert.equal(prepareTextReplacement("note.md", source, "联01/02", "new"), "联01/联02\nnew");
 });
 
 test("empty replacement deletes the unique match and can produce an empty existing file", async t => {

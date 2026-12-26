@@ -250,7 +250,7 @@ test("stock stdio refuses all PDF modes while non-PDF bytes, links and previews 
     width: 16, height: 8, channels: 3, background: "blue",
   } }).png().toBuffer());
   const transport = new StdioClientTransport({ command: process.execPath,
-    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VAULT_ROOT: fixture.vault }, stderr: "pipe" });
+    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VERSION_MODE: "legacy", OBSIDIAN_VAULT_ROOT: fixture.vault }, stderr: "pipe" });
   const client = new Client({ name: "binary-stdio-test", version: "1.0.0" });
   t.after(async () => { await client.close(); });
   await client.connect(transport);

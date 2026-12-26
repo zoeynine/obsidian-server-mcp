@@ -44,7 +44,7 @@ async function fixture(t: TestContext) {
   };
   async function connect(text: boolean) {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const handle = serveStdio(() => createVaultMcpServer(dependencies, text ? { toolProfile: "text" } : {}), { transport: serverTransport });
+    const handle = serveStdio(() => createVaultMcpServer(dependencies, { versionMode: "legacy", toolProfile: text ? "text" : "standard" }), { transport: serverTransport });
     const client = new Client({ name: "version-guard-test", version: "1.0.0" });
     t.after(async () => { try { await client.close(); } finally { await handle.close(); } });
     await client.connect(clientTransport);

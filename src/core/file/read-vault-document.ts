@@ -160,6 +160,20 @@ export async function inspectVaultFile(sandbox: VaultPathSandbox, inputPath: str
   return withVaultFile(sandbox, inputPath, async () => ({}));
 }
 
+/** Discovery hint only. Reopen a candidate for its complete, versioned contents. */
+export async function readVaultFilePrefix(sandbox: VaultPathSandbox, inputPath: string): Promise<Buffer> {
+  const result = await withVaultFile(sandbox, inputPath, async (handle, stats) => {
+    const bytes = Buffer.alloc(Math.min(4096, Number(stats.size)));
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw new VaultDocumentChangedDuringReadError(inputPath);
+      offset += bytesRead;
+    }
+    return { bytes };
+  });
+  return result.bytes;
+}
+
 /** Exact bytes, using the same path, file-handle and snapshot checks as text reads. */
 export async function readVaultFileBytes(
   sandbox: VaultPathSandbox, inputPath: string, options: ReadVaultDocumentOptions = {},

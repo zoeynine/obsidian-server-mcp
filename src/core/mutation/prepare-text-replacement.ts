@@ -1,5 +1,6 @@
 import { assertTextContent } from "../file/text-policy.js";
 import { VaultMutationError } from "./mutation-errors.js";
+import { replacementDifference } from "./replacement-difference.js";
 
 export const MAX_TEXT_REPLACEMENT_INPUT_BYTES = 4 * 1024 * 1024;
 
@@ -22,7 +23,13 @@ export function assertTextReplacementInput(inputPath: string, oldText: string, n
 export function prepareTextReplacement(inputPath: string, content: string, oldText: string, newText: string): string {
   const first = content.indexOf(oldText);
   if (first === -1) {
-    throw new VaultMutationError("text_not_found", "oldText was not found in the current document", { path: inputPath, matchCount: 0 });
+    const hint = replacementDifference(content, oldText);
+    const reason = hint === "ambiguous" ? "Several similar passages are possible." :
+      hint ? `Compare the possible difference at line ${hint.line}, column ${hint.column}.` :
+        "No reliable difference could be isolated.";
+    throw new VaultMutationError("text_not_found", "oldText was not found. Nothing was changed. " + reason, {
+      path: inputPath, matchCount: 0, ...(hint && hint !== "ambiguous" ? { difference: hint } : {}),
+    });
   }
   // Advance one code unit, not oldText.length, so overlapping matches count.
   if (content.indexOf(oldText, first + 1) !== -1) {

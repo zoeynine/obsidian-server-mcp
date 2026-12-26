@@ -5,7 +5,53 @@ references to one exact file, heading or block, without modifying files or
 maintaining a persistent graph. It is not Obsidian Desktop's link resolver.
 The executable entry/help examples live in README's `references` topic.
 
-## Scope and result contract
+## Outgoing mentions and direct reads
+
+The stock server supports the following round trip. Embedding hosts enable
+the same behavior with [the two reader dependencies](../README.md#link-aware-hosts).
+
+1. Call `reference_query` with
+   `{"direction":"outgoing","source":{"path":"notes/A.md"}}`.
+   It reads one Markdown source and extracts local links in source order.
+   It does no filename enumeration and opens no destination.
+2. Select a supported Wikilink from `links`. For example, use
+   `{"link":"[[notes/B#Decisions#Budget|see budget]]","sourcePath":"notes/A.md"}`
+   with `vault_read` or `vault_read_text`. The response carries the target's
+   actual Vault-relative path and the usual whole-file or anchor result.
+3. Call `reference_query` with
+   `{"scope":{"directory":"notes","recursive":true},"target":{"path":"notes/B.md","heading":["Decisions","Budget"]}}`.
+   Inspect the original occurrences in `matches`. To revisit one in context,
+   read its source by path and line. The source may have changed since the query.
+
+The outgoing result is `{direction:"outgoing",source,links}`. Each mention has
+`raw`, `href`, `syntax`, `embed`, offsets, line, column and an optional
+`unsupported` reason. Keep repeated occurrences distinct. Their destinations
+are unverified, including missing targets and attachments. External URLs and
+excluded body regions are skipped. Use only `maxFileBytes`, `maxResults` and
+`maxOutputBytes` for outgoing calls. Overflow fails the whole query.
+
+Both directions hide source versions by default in managed mode. Use
+`includeVersion: true` for the whole source version and guard, or use legacy
+mode with its explicit versions. Neither direction records a complete read.
+
+Direct reads take a single Markdown-note Wikilink (an embed prefix is allowed).
+Use `link` in place of `path`, target and line arguments. An anchor may take
+`scope` as in a semantic read. `maxBytes` applies to the complete source.
+Only a whole-file result counts as reading the final target in full. The server
+selects anchors and computes the version from the same target snapshot.
+It rejects absent, duplicate, malformed and unsupported anchors without
+falling back to a whole-file read. The source path for `[[#Heading]]` or
+`[[./Note]]` is explicit and is never inferred from a previous call.
+
+Use full Vault-relative paths without parent traversal or a leading slash.
+For names containing dots, include the final `.md`. Only a short filename
+needs a bounded recursive inventory of visible Markdown names (20,000 entries,
+2,000 notes). An incomplete or unstable inventory cannot establish uniqueness.
+Use a full path to avoid this scan or resolve a collision. Markdown-style URLs,
+attachment embeds and parent-relative paths found in a note may still appear
+in reference queries. They are outside the direct Wikilink read contract.
+
+## Incoming scope and result contract
 
 `scope: {directory, recursive}` and `target: {path, heading? | block?}` are required.
 The directory is a canonical Vault-relative directory (`""` is root), recursion

@@ -27,6 +27,7 @@ import {
 import type { VaultMarkdownDocumentReader } from "../../src/core/traversal/scan-vault-markdown.js";
 import { getVersionGuard } from "../../src/core/version/content-version.js";
 import { MAX_SEARCH_QUERY_OUTPUT_BYTES } from "../../src/core/search/query-limits.js";
+import { QueryEvaluator } from "../../src/core/search/json-logic-query.js";
 
 test("search_query scopes the files read and retains exact versions and whole-Vault defaults", async (t) => {
   const fixture = await createFixture(t);
@@ -65,6 +66,128 @@ test("search_query scopes the files read and retains exact versions and whole-Va
       versionGuard: getVersionGuard(computeContentVersion(files.get(filename)!)),
     })));
   }
+});
+
+test("literal content search clips around the first hit per line without splitting Unicode or rereading", async (t) => {
+  const fixture = await createFixture(t);
+  const left = "甲".repeat(58), right = "乙".repeat(58);
+  const lines = [
+    "命中" + "开".repeat(150),
+    "前".repeat(100) + "🌱" + left + "命中" + right + "🌱" + "后".repeat(100),
+    "末".repeat(150) + "命中",
+  ];
+  const source = "\uFEFF" + lines[0] + "\r\n\n" + lines[1] + "\r" + lines[2];
+  await writeFile(path.join(fixture.vault, "one.md"), source);
+  let reads = 0;
+  const results = await searchVaultQuery(fixture.sandbox, (file, options) => {
+    reads++;
+    return readVaultDocument(fixture.sandbox, file, options);
+  }, { in: ["命中", { var: ["content", ""] }] }, { maxResults: 1 });
+  assert.equal(reads, 1);
+  const version = computeContentVersion(source);
+  assert.deepEqual(results, [{
+    filename: "one.md", result: true, version, versionGuard: getVersionGuard(version),
+    matches: [
+      { line: 1, text: "命中" + "开".repeat(118), truncated: true },
+      { line: 3, text: left + "命中" + right, truncated: true },
+      { line: 4, text: "末".repeat(118) + "命中", truncated: true },
+    ],
+  }]);
+  const longNeedle = "末".repeat(130);
+  const [row] = await runQuery(fixture, { in: [longNeedle, { var: "content" }] });
+  assert.deepEqual(row?.matches, [{ line: 4, text: "末".repeat(120), truncated: true }]);
+});
+
+test("search_query never infers body lines from a truthy value or an ambiguous expression", async (t) => {
+  const fixture = await createFixture(t);
+  const source = "---\nkey: same\n...\nsame here\nagain";
+  await writeFile(path.join(fixture.vault, "same.md"), source);
+  const content = { var: "content" }, direct = { in: ["same", content] };
+  const literal = { ...direct, extra: true };
+  const version = computeContentVersion(source);
+  for (const [query, result] of [
+    [{ in: ["same", { var: "path" }] }, true],
+    [{ in: ["same", { var: "frontmatter.key" }] }, true],
+    [{ in: ["here\nagain", content] }, true],
+    [{ in: [" ", content] }, true],
+    [{ in: ["", content] }, true],
+    [{ in: [{ cat: ["sa", "me"] }, content] }, true],
+    [{ in: ["same", { cat: [content] }] }, true],
+    [{ regexp: ["same", content] }, true],
+    [{ "!": { in: ["absent", content] } }, true],
+    [{ or: [true, direct] }, true],
+    [{ and: [direct, { var: "path" }] }, "same.md"],
+    [literal, literal],
+  ] as const) {
+    assert.deepEqual(await runQuery(fixture, query), [
+      { filename: "same.md", result, version, versionGuard: getVersionGuard(version) },
+    ], JSON.stringify(query));
+  }
+  assert.deepEqual(await runQuery(fixture, { in: ["SAME", content] }), []);
+});
+
+test("the worker charges UTF-8 JSON bytes for excerpts, escapes and both clipping flags", async (t) => {
+  const evaluator = new QueryEvaluator({ in: ["x", { var: "content" }] });
+  t.after(() => evaluator.close());
+  const line = 'x中文🌱\t"\\n\\u4e2d' + "\u0001".repeat(120);
+  const content = [line, "x", "xx", "x"].join("\r\n");
+  const { bytes, preview } = await evaluator.evaluate({
+    content, path: "test.md", frontmatter: {}, tags: [],
+    stat: { size: Buffer.byteLength(content), ctime: 0, mtime: 0 },
+  });
+  const expected = { matches: [
+    { line: 1, text: line.slice(0, 120), truncated: true },
+    { line: 2, text: "x" }, { line: 3, text: "xx" },
+  ], moreLines: true };
+  assert.deepEqual(preview, expected);
+  assert.equal(bytes, Buffer.byteLength(JSON.stringify({ result: true, ...expected })) - Buffer.byteLength('{"result":}'));
+});
+
+test("only automatic excerpts for configured paths disappear on recursive root scans", async (t) => {
+  const fixture = await createFixture(t);
+  const hidden = ["Room/Memory/archive/a.md", "Room/日记/b.md", "Room/snapshot.md", "journal.md"];
+  const visible = ["Room/MemoryWork/c.md", "Room/snapshot.md.old.md", "Other/Memory/d.md"];
+  const body = "needle private\nneedle\nneedle\nneedle";
+  for (const file of [...hidden, ...visible]) {
+    const target = path.join(fixture.vault, file);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, body);
+  }
+  const config = { wholeVaultPreviewExclusions: ["Room/memory", "Room/日记", "room/SNAPSHOT.md", "journal.md"] };
+  const query = { in: ["needle", { var: "content" }] };
+  const version = computeContentVersion(body);
+  const rows = await runQuery(fixture, query, config);
+  assert.deepEqual(rows.map(row => row.filename), [...hidden, ...visible].sort());
+  for (const row of rows) {
+    if (hidden.includes(row.filename)) {
+      assert.deepEqual(row, { filename: row.filename, result: true, version, versionGuard: getVersionGuard(version) });
+    } else {
+      assert.equal(row.matches?.[0]?.text, "needle private");
+      assert.equal(row.moreLines, true);
+    }
+  }
+  // An explicit nonrecursive root scan only sees the single file at root.
+  for (const directory of ["", "Room/日记"]) {
+    const selected = await runQuery(fixture, query, { ...config, scope: { directory, recursive: false } });
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0]?.matches?.[0]?.text, "needle private");
+  }
+  const values = await runQuery(fixture, { var: "content" }, config);
+  assert.ok(values.length === rows.length && values.every(row => row.result === body));
+  await assertBudget(runQuery(fixture, query, { ...config, maxResults: 1 }), "maxResults", 1, 2n);
+});
+
+test("withheld lines never enter the worker response or its output budget", async t => {
+  const evaluator = new QueryEvaluator({ in: ["needle", { var: "content" }] });
+  t.after(() => evaluator.close());
+  const content = "needle secret\n".repeat(4);
+  const note = { content, path: "Room/diary/a.md", frontmatter: {}, tags: [],
+    stat: { size: Buffer.byteLength(content), ctime: 0, mtime: 0 } };
+  const hidden = await evaluator.evaluate(note, false);
+  assert.equal(hidden.result, true);
+  assert.equal(hidden.bytes, Buffer.byteLength("true"));
+  assert.equal(hidden.preview, undefined);
+  assert.equal((await evaluator.evaluate(note)).preview?.moreLines, true);
 });
 
 test("search_query includes each version guard in its aggregate output budget", async (t) => {

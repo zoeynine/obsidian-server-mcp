@@ -16,7 +16,7 @@ async function fixture(t: TestContext) {
   const client = new Client({ name: "replace-text-stdio-test", version: "1.0.0" });
   t.after(async () => { try { await client.close(); } finally { await rm(root, { recursive: true, force: true }); } });
   await client.connect(new StdioClientTransport({ command: process.execPath,
-    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VAULT_ROOT: vault }, stderr: "pipe" }));
+    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VERSION_MODE: "legacy", OBSIDIAN_VAULT_ROOT: vault }, stderr: "pipe" }));
   return { client, vault };
 }
 
@@ -137,6 +137,28 @@ test("stdio replace-text matching errors are bounded and leave bytes unchanged",
     assert.deepEqual(await readFile(file), Buffer.from(scenario.source));
     assert.deepEqual(await readdir(vault), ["note.md"]);
   }
+});
+
+test("stdio offers bounded comparison text only on a confirmed zero match, after version checks", async t => {
+  const { client, vault } = await fixture(t);
+  const file = path.join(vault, "note.md");
+  const left = "private before" + "🙂".repeat(14) + "联01/";
+  const right = "02" + "助".repeat(180) + "private after";
+  const source = "# Note\r\n\r\n" + left + "联" + right + "\n";
+  await writeFile(file, source);
+  const replace = (ifMatch: string) => client.callTool({ name: "vault_replace_text",
+    arguments: { path: "note.md", oldText: left + right, newText: "never saved", ifMatch } });
+  const stale = error(await replace(computeContentVersion("stale")));
+  assert.equal(stale.code, "vault_mutation.version_conflict");
+  assert.equal(stale.details?.["difference"], undefined);
+  const failure = error(await replace(computeContentVersion(source)));
+  assert.equal(failure.code, "vault_mutation.text_not_found");
+  const before = "🙂".repeat(12) + "联01/", after = "02" + "助".repeat(14);
+  assert.deepEqual(failure.details, { path: "note.md", matchCount: 0,
+    difference: { line: 3, column: left.length + 1, provided: before + after, actual: before + "联" + after } });
+  assert.doesNotMatch(JSON.stringify(failure), /private|never saved/u);
+  assert.deepEqual(await readFile(file), Buffer.from(source));
+  assert.deepEqual(await readdir(vault), ["note.md"]);
 });
 
 test("stdio replace-text is existing-only and enforces the combined UTF-8 input budget", async t => {

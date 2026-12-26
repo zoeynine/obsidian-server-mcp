@@ -70,7 +70,7 @@ async function fixture(t: TestContext) {
   };
   async function openServer(options: VaultMcpServerOptions = {}, overrides: Partial<VaultMcpServerDependencies> = {}) {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const handle = serveStdio(() => createVaultMcpServer({ ...dependencies, ...overrides }, options), { transport: serverTransport });
+    const handle = serveStdio(() => createVaultMcpServer({ ...dependencies, ...overrides }, { ...options, versionMode: "legacy" }), { transport: serverTransport });
     const client = new Client({ name: "vault-text-tools-test", version: "1.0.0" });
     let closed = false;
     const endpoint = { client, async close() {
@@ -425,6 +425,36 @@ test("text search preserves non-boolean JSON values and exact-byte source versio
   }
 });
 
+test("text search preserves literal source lines, newline positions and source versions in compact JSON", async t => {
+  const f = await fixture(t);
+  const filename = `${directory}/搜索原文.md`;
+  const lines = ["\uFEFF---", "title: frontmatter-only needle", "tags: [needle]", "---", "# Root",
+    '  needle 中文 "双引号" C:\\notes\\原文，字面 \\n 和 \\u4e2d\t保留 Tab  ',
+    "needle English needle", "", "needle 第三行 🌱", "needle 第四行"];
+  const matches = [{ line: 6, text: lines[5] }, { line: 7, text: lines[6] }, { line: 9, text: lines[8] }];
+  const original = lines.slice(0, 6).join("\r\n") + "\r" + lines.slice(6).join("\n");
+  await writeFile(path.join(f.vault, filename), original, "utf8");
+  const version = computeContentVersion(original), versionGuard = getVersionGuard(version);
+  for (const [query, result, extra] of [
+    [{ in: ["needle", { var: "content" }] }, true, { matches, moreLines: true }],
+    [{ in: ["第三行", { var: "content" }] }, true, { matches: [{ line: 9, text: lines[8] }] }],
+    [{ in: ["\\n 和 \\u4e2d", { var: "content" }] }, true, { matches: [{ line: 6, text: lines[5] }] }],
+    [{ in: ["frontmatter-only", { var: "content" }] }, true, {}],
+    [{ in: ["needle", { var: "tags" }] }, true, {}],
+    [{ var: "frontmatter.title" }, "frontmatter-only needle", {}],
+  ] as const) {
+    const args = { query, scope: { directory, recursive: false } };
+    const standard = await f.standard.client.callTool({ name: "search_query", arguments: args });
+    const text = await f.compatibility.client.callTool({ name: "search_query_text", arguments: args });
+    assert.notEqual(standard.isError, true, JSON.stringify(standard));
+    assert.notEqual(text.isError, true, JSON.stringify(text));
+    assert.deepEqual(standard.content, []);
+    const expected = { results: [{ filename, result, version, versionGuard, ...extra }] };
+    assert.deepEqual(standard.structuredContent, expected);
+    assert.deepEqual(textPayload(text), expected);
+  }
+});
+
 test("text-profile help, tags and references return compact JSON with the standard data contract", async t => {
   const f = await fixture(t);
   const rawReference = `[[${notePath}|中文引用]]`;
@@ -453,7 +483,11 @@ test("text-profile help, tags and references return compact JSON with the standa
     const payload = textPayload(text) as { text: string };
     assert.deepEqual(Object.keys(payload), ["text"]);
     assert.equal(typeof payload.text, "string");
-    if ("topic" in args) {
+    if (args.topic === "references") {
+      const guide = (standard.structuredContent as { text: string }).text;
+      assert.ok(guide.includes('vault_read({"link":'));
+      assert.deepEqual(payload, { text: guide.replace('vault_read({"link":', 'vault_read_text({"link":') });
+    } else if ("topic" in args) {
       assert.deepEqual(payload, standard.structuredContent);
     } else {
       const names = payload.text.split("\nTools:\n")[1]?.split("\n");
@@ -551,6 +585,7 @@ test("text navigation retains strict input validation", async t => {
     ["search_query_text", { query: { var: "path" }, maxResults: 0 }],
     ["search_query_text", { query: { var: "path" }, scope: { directory, recursive: "true" } }],
     ["search_query_text", { query: { var: "path" }, force: true }],
+    ["search_query_text", { query: { var: "path" }, wholeVaultPreviewExclusions: [] }],
   ] as const) {
     const result = await f.compatibility.client.callTool({ name, arguments: args });
     assert.equal(result.isError, true);
@@ -583,6 +618,46 @@ test("text navigation preserves real path, budget and business errors", async t 
     assert.equal(error.error.code, code);
     assert.deepEqual(error, readToolErrorPayload(canonical));
     assertSafeResult(text, f.root);
+  }
+});
+
+test("search profiles report only filenames for malformed and unsupported frontmatter", async t => {
+  for (const [frontmatter, code] of [
+    ["privateField: yaml-secret: invalid", "vault_semantic.invalid_frontmatter"],
+    ["privateField: &private-anchor yaml-secret", "vault_semantic.unsupported_yaml"],
+  ] as const) {
+    await t.test(code, async child => {
+      const f = await fixture(child);
+      const filename = "格式问题 🌱.md";
+      const nestedDirectory = "隐私子目录";
+      const damagedPath = path.join(f.vault, directory, nestedDirectory, filename);
+      const damagedBytes = Buffer.from(`---\r\n${frontmatter}\r\n---\r\nprivate-body-secret\r\n`, "utf8");
+      await mkdir(path.dirname(damagedPath), { recursive: true });
+      await writeFile(damagedPath, damagedBytes);
+      const args = { query: { if: [
+        { "==": [{ var: "path" }, notePath] }, "partial-result-secret", false,
+      ] } };
+      for (const [endpoint, name] of [
+        [f.standard, "search_query"], [f.compatibility, "search_query_text"],
+      ] as const) {
+        const result = await endpoint.client.callTool({ name, arguments: args });
+        const payload = readToolErrorPayload(result);
+        assert.deepEqual(Object.keys(payload), ["error"]);
+        assert.deepEqual(Object.keys(payload.error).sort(), ["code", "details", "message"]);
+        assert.equal(payload.error.code, code);
+        assert.deepEqual(payload.error.details, { filename });
+        assert.match(payload.error.message, /Report the filename to the user/iu);
+        assert.match(payload.error.message, /do not read or repair the note/iu);
+        const serialized = JSON.stringify(result);
+        for (const secret of [
+          directory, nestedDirectory, notePath, "privateField", "yaml-secret",
+          "private-anchor", "private-body-secret", "partial-result-secret",
+        ]) assert.equal(serialized.includes(secret), false, secret);
+        assertSafeResult(result, f.root);
+        assert.deepEqual(await readFile(damagedPath), damagedBytes);
+      }
+      assert.deepEqual(await readFile(path.join(f.vault, notePath)), Buffer.from(source, "utf8"));
+    });
   }
 });
 

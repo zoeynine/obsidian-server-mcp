@@ -45,7 +45,7 @@ export async function binaryClient(t: TestContext, options: {
     mutations: await VaultMutationStore.create(fixture.sandbox),
     readBinary: options.readBinary ?? ((p, o) => readVaultBinary(fixture.sandbox, p, o)),
     ...(options.createLink ? { createBinaryLink: options.createLink } : {}),
-  }, { transport: serverTransport });
+  }, { transport: serverTransport }, { versionMode: "legacy" });
   const client = new Client({ name: "binary-test", version: "1.0.0" });
   t.after(async () => { try { await client.close(); } finally { await handle.close(); } });
   await client.connect(clientTransport);

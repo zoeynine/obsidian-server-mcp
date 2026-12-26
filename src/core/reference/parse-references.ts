@@ -2,6 +2,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { buildModel, type SectionNode } from "markdown-patch";
 import { frontmatterRegion, withoutBom } from "../document/note-json.js";
 import { ReferenceQueryError, type ParsedReference, type ParsedReferences } from "./types.js";
+import { MAX_REFERENCE_LENGTH, wikilinkHref } from "./wikilink.js";
 
 interface Node {
   type: string;
@@ -95,7 +96,7 @@ export function parseReferences(source: string, includeTargets = false): ParsedR
   }
   const links: ParsedReference[] = [];
   const add = (start: number, end: number, href: string, syntax: ParsedReference["syntax"], embed: boolean, unsupported?: string): void => {
-    if (links.length >= 10_000 || end - start > 16_384) throw new ReferenceQueryError("parse_limit", "links");
+    if (links.length >= 10_000 || end - start > MAX_REFERENCE_LENGTH) throw new ReferenceQueryError("parse_limit", "links");
     let low = 0, high = lineStarts.length;
     while (low + 1 < high) { const mid = (low + high) >>> 1; if (lineStarts[mid]! <= start) low = mid; else high = mid; }
     links.push({ start, end, line: low + 1, column: start - lineStarts[low]! + 1, raw: source.slice(start, end), href,
@@ -108,7 +109,7 @@ export function parseReferences(source: string, includeTargets = false): ParsedR
     let end = i + 2;
     while (end < source.length && source[end] !== "\n" && source[end] !== "\r" &&
       !(source.startsWith("]]", end) && !escaped(source, end))) {
-      if (end - i > 16_384) throw new ReferenceQueryError("parse_limit", "link_length");
+      if (end - i > MAX_REFERENCE_LENGTH) throw new ReferenceQueryError("parse_limit", "link_length");
       end++;
     }
     const closed = source.startsWith("]]", end);
@@ -116,7 +117,7 @@ export function parseReferences(source: string, includeTargets = false): ParsedR
     const stop = closed ? end + 2 : end;
     const embed = i > 0 && source[i - 1] === "!" && !escaped(source, i - 1);
     const start = embed ? i - 1 : i;
-    const destination = inner.split(/\\?\|/u)[0]!.trim().replace(/\\([\\[\]|])/gu, "$1");
+    const destination = wikilinkHref(inner);
     const nested = inner.includes("[[") || markdown.some(node => { const [s, e] = range(node); return s < stop && e > i; });
     const obscured = protectedBytes.subarray(i, stop).some(value => value !== 0);
     add(start, stop, destination, "wikilink", embed,

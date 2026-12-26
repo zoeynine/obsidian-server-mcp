@@ -14,7 +14,7 @@ test("stdio wire errors omit structuredContent while mutation success still matc
   const vault = await mkdtemp(path.join(workspace, "error-contract-vault-"));
   const client = new Client({ name: "error-contract-stdio-test", version: "1.0.0" });
   const transport = new StdioClientTransport({ command: process.execPath,
-    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VAULT_ROOT: vault }, stderr: "pipe" });
+    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VERSION_MODE: "legacy", OBSIDIAN_VAULT_ROOT: vault }, stderr: "pipe" });
   t.after(async () => {
     try { await client.close(); } finally { await rm(vault, { recursive: true, force: true }); }
   });

@@ -2,6 +2,7 @@ node_modules/
 .npm-cache/
 dist/
 .test-dist/
+/.test-tmp/
 *.tsbuildinfo
 .env
 .env.*

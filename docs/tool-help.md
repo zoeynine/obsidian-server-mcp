@@ -1,5 +1,8 @@
 # Tool reference
 
+The version arguments and receipts below describe legacy mode. See
+[managed versions](managed-versions.md) for the default workflow and recovery.
+
 These marked sections are the canonical detailed tool manuals bundled by
 `obsidian_help`. Examples are independent requests, not a sequence to replay.
 Replace `<current version>` with the exact `sha256:` token from the indicated
@@ -92,14 +95,14 @@ Related guides: `read`, `paths`. Related tools: `vault_read`, `search_query`,
 <!-- /obsidian-help -->
 
 <!-- obsidian-help:vault_read -->
-## vault_read — Read text or a structured target
+## vault_read — Read text, source lines or a structured target
 
 Read a complete UTF-8 text file with metadata, or select one heading, referenced
 block or frontmatter property. Use `vault_get_document_map` to discover
 structural addresses without returning the whole body; use `vault_read_binary`
 for supported attachments.
 
-`path` is required. Omit `targetType`, `target` and `scope` for a whole-file
+Give a Vault-relative `path` or, where enabled, a single `link`. Omit line parameters, `targetType`, `target` and `scope` for a whole-file
 read. The result contains canonical `path`, unchanged `content`, direct `tags`
 without `#` or added parent tags, parsed `frontmatter`, filesystem `stat`, and
 the exact-byte SHA-256 `version` and its fixed 16-hex `versionGuard`.
@@ -108,7 +111,28 @@ the exact-byte SHA-256 `version` and its fixed 16-hex `versionGuard`.
 timestamps are informational; use `version` as `ifMatch` or copy `versionGuard`
 as `ifMatchGuard`, never both. See guide `write` for the short guard's limits.
 
-For a targeted read, supply `targetType` and `target` together. Heading arrays
+With link reading enabled, pass a Wikilink directly, for example
+`{"link":"[[notes/Plan#Review|decision]]"}`. Use `sourcePath` with
+`[[#Review]]` or `[[./Plan]]`. Follow only Markdown notes. Use a complete
+Vault-relative path for a duplicate filename and an explicit `.md` for
+names containing dots. A short name must be unique in the bounded Vault
+inventory. Heading suffixes such as `#Parent#Child` and blocks such as
+`#^item-1` must identify one supported anchor. Missing or ambiguous anchors
+fail without returning the whole file. The result uses the resolved path.
+Link reads accept `maxBytes` and, for an anchor, `scope`. Omit `path`,
+`targetType`, `target` and line numbers. Parent traversal is rejected.
+
+To get one unabridged line, use `{"path":"note.md","startLine":37}`. Set
+`endLine` to include all lines through that number. Both are positive integers
+counting from 1, including frontmatter and empty lines. CRLF, LF and CR each
+count as one break. A final break adds no extra line and an empty file has none.
+Neither bound may exceed the last line. Reversed ranges, `endLine` alone and
+combinations with `targetType`, `target` or `scope` fail. The `result` string
+preserves a BOM on line 1 and all internal breaks. It excludes the final
+selected line ending. Line reads skip parsing and return the whole source's
+`version` and `versionGuard` alongside `path` and `result`.
+
+For a semantic read, supply `targetType` and `target` together. Heading arrays
 are exact full ancestor paths from the top level. Copy keys unchanged from the
 map, including duplicate disambiguators; even a one-element array stays exact.
 A bare string instead names a heading label that must be unique in the whole
@@ -134,10 +158,12 @@ Targeted results contain `path`, the full source's `version` and `versionGuard`,
 Markdown text for heading/block reads, or the selected typed frontmatter value.
 Targeted heading levels are relative; their displayed `#` counts do not prove
 stored hierarchy. For exact literal replacement, copy an unchanged slice from
-a whole-file read's `content` and the version from that same response.
+a whole-file read's `content` or a line read's `result` and use the version
+from that same response.
 
-`maxBytes` limits the **entire source file**, including for a small target. It
-defaults to 4 MiB and accepts integers from 0 through 64 MiB (67,108,864 bytes).
+`maxBytes` limits the **entire source file**, including for a small target.
+Usually omit it for the 4 MiB default. The maximum is 64 MiB (67,108,864 bytes)
+and 0 permits only empty files. Use a target or line range to limit the response.
 For `vault_read.too_large`, numeric `error.details.observedSizeBytes` can be
 reused as `maxBytes` when it is within that hard cap. Larger files cannot be
 recovered by raising the limit. Above `Number.MAX_SAFE_INTEGER`, the numeric
@@ -188,8 +214,8 @@ unique in the document can be read directly with `vault_read` and a string
 `target`, without first requesting a map. Use `vault_read` when the text itself
 or an exact source slice is needed.
 
-`path` is required. Optional `maxBytes` limits the entire source, default
-4 MiB and hard maximum 64 MiB; it does not limit the size of a selected section.
+`path` is required. Optional `maxBytes` limits the entire source file.
+Omit it for 4 MiB. The maximum is 64 MiB and 0 permits only empty files.
 Optional `maxHeadings` is an integer from 1 through 100,000, default 10,000.
 
 The result contains `path`, exact-byte `version`, `versionGuard`, a nested `headings` tree,
@@ -269,27 +295,48 @@ Optional budget inputs normally can be omitted:
 | `maxResults` | 500 | 10,000 |
 
 Counts are positive integers; the two byte inputs also accept zero.
-`maxTotalBytes` limits scanned source bytes, not response size. Result values
-and aggregate accounting have a fixed 4 MiB output budget including
-conservative per-result overhead; `maxOutputBytes` is **not** an input.
+`maxTotalBytes` counts scanned source bytes. The fixed 4 MiB budget covers
+individual values and aggregate results, including JSON-escaped excerpts
+and conservative per-file overhead. Transport framing is separate.
+`maxOutputBytes` is **not** an input.
 Queries also have input/structure and worker limits: 16 KiB serialized query,
 64 operator nodes, eight operator levels and 1,024 UTF-16 units per evaluated
 literal string, with bounded evaluation time and concurrency.
 
-The result's `results` contains `filename`, the evaluated source's exact-byte
-`version`, `versionGuard`, and the query's truthy `result`. The result is not automatically a
-snippet or Boolean. Null, false, zero, empty strings, empty arrays and empty
+Each entry in `results` contains `filename`, the evaluated source's exact-byte
+`version`, `versionGuard`, and the query's truthy `result`, which can be a
+boolean or data. Null, false, zero, empty strings, empty arrays and empty
 objects are omitted. Each version describes its source observation; the scan
 is not an atomic whole-Vault snapshot.
+
+For a direct `{"in":["needle",{"var":"content"}]}` query with a nonblank
+single-line literal, `matches` shows the first three distinct matching body
+lines, once per line. Each `line` counts from 1 at the start of the file,
+including frontmatter and blank lines. Each `text` is an exact source slice
+without the line ending. Longer lines have `truncated: true` and show up to
+120 UTF-16 units around the first hit, starting at the hit for a longer
+literal. The file has `moreLines: true` if further lines match.
+For a recursive root search (including omitted `scope`), the host can
+suppress both fields for selected files and directories. A named directory
+scope restores previews. Explicit expression values remain unchanged.
+Frontmatter-only hits retain `result` without `matches`. Other expressions,
+including regular expressions, negation and combined conditions, return
+their usual values without line evidence.
 
 Overflow fails explicitly without partial results. For
 `search_query.budget_exceeded`, inspect `error.details.budget`: narrow `scope`,
 return a smaller value, or intentionally raise that configurable budget within
 its maximum. For `maxOutputBytes`, reduce returned values or matches. Correct
-invalid expressions using `search_query.invalid_query`'s reason. Malformed or
-unsupported frontmatter in any scanned note fails the scan; a query path
-condition does not bypass it. Reconcile traversal/source changes before a new
-call; no automatic retries occur.
+invalid expressions using `search_query.invalid_query`'s reason. Reconcile
+traversal/source changes before a new call. There are no automatic retries.
+
+Malformed or unsupported frontmatter stops the scan even if the note would
+fail a query path condition. For `vault_semantic.invalid_frontmatter` and
+`vault_semantic.unsupported_yaml`, `error.details.filename` gives only the
+first failing note's filename including its extension. The error omits
+directories, property values and body text. Report the filename to the user
+for identification only. Do not read or repair the note in response to this
+error. Different directories may contain notes with the same name.
 
 Find notes containing the case-sensitive literal `needle`:
 
@@ -439,6 +486,17 @@ Related guides: `binary`, `paths`. Related tools: `vault_list`, `vault_read`,
 
 <!-- obsidian-help:reference_query -->
 ## reference_query — Find bounded references to a file or anchor
+
+For outgoing links, where enabled, pass
+`{"direction":"outgoing","source":{"path":"notes/A.md"}}`.
+The result contains `direction`, `source` and `links` in source order,
+including repeated mentions and their original positions. It reads only
+the named source. Destinations are unverified. Follow a supported Markdown
+note Wikilink by passing its `raw` to `vault_read` as `link` with
+`source.path` as `sourcePath`. Only `maxFileBytes`, `maxResults` and
+`maxOutputBytes` apply to this direction.
+
+For incoming references, omit `direction` and `source`.
 
 Find supported internal references to one exact file, heading or block without
 modifying files or maintaining a link database. Use `search_query` for literal
@@ -637,8 +695,8 @@ or source-sensitive edit; use `vault_patch` for a known heading/block/property,
 `vault_append` for a file-end addition, or `vault_write` for a complete rewrite.
 
 Required fields are `path`, nonempty `oldText`, `newText` and exactly one of
-`ifMatch` or `ifMatchGuard`. First read the **whole file** with `vault_read`,
-copy an unchanged slice from its `content`, and copy that same response's
+`ifMatch` or `ifMatchGuard`. Use `vault_read` to get the whole file or exact
+source lines. Copy an unchanged slice of `content` or `result` and the same response's
 `versionGuard` into `ifMatchGuard` (or full `version` into `ifMatch`).
 Targeted heading reads normalize levels and may not provide an exact
 source slice.
@@ -659,9 +717,14 @@ malformed text are refused. Replacement does not run the Markdown parser,
 but the recommended whole-file read still parses frontmatter and can reject
 malformed or unsupported YAML; this is not a malformed-YAML recovery workflow.
 
-`vault_mutation.text_not_found` gives `matchCount: 0`;
-`vault_mutation.ambiguous_text` gives `matchCountAtLeast: 2`. Neither exposes
-offsets or snippets. Reread and expand `oldText` with surrounding original text
+`vault_mutation.text_not_found` gives `matchCount: 0`. When one character
+appears missing, extra or different, `error.details.difference` can include
+one-based `line` and `column` (UTF-16 units), plus `provided` and `actual`
+with up to 16 Unicode code points on either side. The bounded check omits
+the hint for ambiguous, very short, very long or highly repetitive inputs.
+Check the complete line with `vault_read` and `startLine` before correcting it.
+`vault_mutation.ambiguous_text` gives `matchCountAtLeast: 2` without excerpts.
+Reread and expand `oldText` with surrounding original text
 until the intended location is unique. On a version conflict, reconcile with
 the current whole-file text. Nothing is written for these match failures, and
 no mutation is automatically retried.

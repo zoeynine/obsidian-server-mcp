@@ -4,6 +4,37 @@
 
 ### Added
 
+- Follow a complete Wikilink with `vault_read` or `vault_read_text` using
+  `link` in place of `path`. Markdown notes, plain heading paths, display
+  labels and block anchors share the reference resolver. Relative and
+  same-note links require `sourcePath`. Ambiguous or missing anchors fail
+  without widening the read. Only returned whole-note content records a
+  managed read against the resolved path.
+- `reference_query` can extract one Markdown source's outgoing mentions with
+  `direction: "outgoing"` and `source.path`, retaining raw links and source
+  locations without reading neighbors. Existing scoped incoming calls and
+  results remain compatible. Stdio enables both capabilities, while embedding
+  hosts opt into `readLink` and `outgoingQuery` dependencies. Tool counts stay
+  unchanged.
+- Read complete source lines with `startLine` and optional inclusive `endLine`
+  on both read tools. These partial reads do not advance managed edit checks.
+- A failed exact replacement can report a single likely character difference
+  with its line, column and short comparison text. It never applies the hint.
+- Direct `in` searches for a single-line literal in `content` now show up
+  to three matching body lines per note in both profiles. Strict clients
+  should allow optional `matches` and `moreLines` alongside the existing
+  `result`. Excerpts count towards the fixed search output budget.
+- Embedding hosts can hide automatic previews for selected paths during
+  whole-Vault searches while retaining matching files and query results.
+  Searches scoped to a named folder continue to show matching lines.
+- Add managed version checks as the default MCP workflow. Complete reads are
+  remembered per connection and consumed by successful writes. Appends, unique
+  literal replacements and pure insertions can run consecutively without
+  copying version tokens. Reviewed edits stop when the observed file changed.
+- Save exact previous bytes before managed replacement or deletion, including
+  an overwritten move destination. A failed backup stops publication. Protected
+  records are deduplicated per path and content, renewed on repeated saves and
+  cleaned after more than 30 days. Pure additions do not create backup copies.
 - Heading reads accept a bare string as a unique raw heading label anywhere in
   the document. Arrays and JSON-encoded string arrays retain exact full-path
   addressing. Ambiguous labels fail with bounded canonical candidate paths;
@@ -21,8 +52,24 @@
   or patches. Integrations with strict insertion-result schemas must accept
   both fields; other mutation receipts keep their existing shape.
 
+### Compatibility and migration
+
+- Everyday managed outputs omit `version` and `versionGuard`. Advanced callers
+  can request them with `includeVersion: true` and still supply one explicit
+  `ifMatch` or `ifMatchGuard`. These advanced inputs are hidden from discovery.
+  Set `OBSIDIAN_VERSION_MODE=legacy` for stdio or `versionMode: "legacy"` for an
+  embedded server to keep the explicit-guard interface without managed backups.
+  This compatibility mode is independent of standard/Text presentation.
+  These changes remain unreleased and do not alter the contracts of published tags.
+
 ### Fixed
 
+- When invalid frontmatter or unsupported YAML stops a search, both
+  `search_query` and `search_query_text` now include the first affected
+  note's filename in `error.details.filename`. The existing error codes
+  are preserved. The filename omits directories and may be ambiguous.
+  This partially addresses [#1](https://github.com/zoeynine/obsidian-server-mcp/issues/1).
+  Tag listing is unchanged. Neither scan skips malformed notes.
 - Missing-heading read errors explain unique-label string targets, exact
   case-sensitive matching and unsupported anchor/link syntax. Invalid heading
   patch targets now identify the exact-path requirement instead of suggesting

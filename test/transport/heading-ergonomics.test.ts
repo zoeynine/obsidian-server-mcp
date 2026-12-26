@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
     const options: VaultMcpServerOptions = profile === "text" ? { toolProfile: "text" }
       : profile === "legacy" ? { enableTextRead: true } : {};
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const handle = serveStdio(() => createVaultMcpServer(writable ? { ...reads, mutations } : reads, options), { transport: serverTransport });
+    const handle = serveStdio(() => createVaultMcpServer(writable ? { ...reads, mutations } : reads, { ...options, versionMode: "legacy" }), { transport: serverTransport });
     const client = new Client({ name: "heading-ergonomics-test", version: "1.0.0" });
     endpoints.push({ async close() { try { await client.close(); } finally { await handle.close(); } } });
     await client.connect(clientTransport);

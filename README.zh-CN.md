@@ -10,27 +10,41 @@
 - 不维护第二套搜索数据库或链接图；
 - 不在 MCP 内复制一套部署权限系统；
 - 读写使用 Vault-relative path、路径/符号链接保护与精确版本检查；
-- mutation 对已有文件使用 `version / ifMatch`，或便于回填的 `versionGuard / ifMatchGuard`，在发现内容变化时明确拒绝；
+- 默认由 MCP 记住这条连接最近一次全文读取的版本，覆盖前自动核对、备份。遇到版本冲突会停止写入。
 - Linux headless/VPS 是正式支持目标；Windows 仅用于本地开发。
 
 完整 contract、边界和所有细节以 [英文 README](README.md) 为准。这份中文页只做快速导览。
 
+本文的托管版本管理属于当前工作树的未发布改动。
+已发布标签沿用各标签自己的文档和工具契约，变化见 [Unreleased](CHANGELOG.md#unreleased)。
+
 ## 能做什么
 
-默认 surface 共 **14 个 MCP 工具**，包括：
+默认提供 **15 个 MCP 工具**。
 
 - 列出、读取 Vault 文件与指定 heading / block / frontmatter；
 - 获取 document map，定位可精确读取或修改的结构节点；
 - 创建、覆盖、追加与结构化 patch Markdown；
 - 对已有文本文件做整文件范围内、唯一命中的精确字符串替换；
 - 使用 JsonLogic 搜索 Markdown / path / tags / frontmatter / stat，可通过可选 `scope` 限定目录并选择是否递归；
-- 查询指向指定文件、heading 或 block 的引用，并区分 confirmed / uncertain；
+- 从一篇笔记提取正向链接，沿双链读取 Markdown 笔记、heading 或 block，反查引用并区分 confirmed / uncertain；
 - 列出 tags；
 - 读取图片预览与非 PDF 附件；
 - 移动和删除文件；
 - 按需读取 `obsidian_help`：省略 topic 可查看 Guides 和当前端点的 Tools；按具体工具名（如 `search_query`）查看契约与示例，按功能主题（如 `search`）查看跨工具工作流。text 名称复用同一份工具手册。
 
 其中 `vault_patch`、引用查询、binary delivery、错误语义和预算限制等完整说明都在英文 README 与 `docs/` 中。
+`search_query` 和 `search_query_text` 都保留 JsonLogic 的原始求值结果 `result`。
+例如，用 `{"query":{"in":["交接",{"var":"content"}]}}` 搜索时，正文命中的笔记还会带上
+`matches`，例如 `[{"line":6,"text":"周三交接样机，电源线一起带上。"}]`。
+行号从文件第 1 行算起，每篇最多展示前三个不同的命中行。还有命中行时标记
+`moreLines: true`。长行围绕首次命中截取连续原文，最多 120 个 UTF-16 单元，
+截短时该行带 `truncated: true`。只在前言中命中时仍返回笔记，不附正文。
+仅直接查找单行、非空白的字面词提供命中行。属性、标签、路径、正则和组合查询保持原样。
+Text 搜索仍返回一个 JSON 文本块，解析一次即可取到原文。
+宿主可以为指定目录或文件关闭全库搜索中自动附带的命中行。省略 `scope` 和递归搜索
+根目录都属于全库搜索。指定目录后照常显示。此设置只影响预览，文件名和表达式
+主动请求的 `result` 保持不变。
 
 嵌入式宿主可通过实例选项 `toolProfile: "text"`，将读取、目录、文档结构和搜索
 四个工具替换为 `vault_read_text`、`vault_list_text`、
@@ -38,15 +52,43 @@
 限制和业务逻辑。text 配置的所有工具都不声明 `outputSchema`、不返回
 `structuredContent`，成功结果仍在内部校验；普通数据、帮助和写入回执使用紧凑 JSON。
 全文读取分为两个 text 块：第一块是完整元数据与 `textField: "content"`，第二块直接放原样正文。
-heading/block 定向读取对应 `textField: "result"`，保留原有语义与相对标题层级；
+按行读取和 heading/block 定向读取使用 `textField: "result"`。按行读取返回原文，按标题读取沿用相对层级。
 frontmatter 定向读取的所有类型（包括字符串）保持单块 JSON。空正文也保留第二块。
 图片、附件保留原生内容块，其元数据移到首个 JSON text 块。
-默认 `standard` 和 `text` 配置都保留 14 个工具，操作语义相同，无需客户端手动关闭重复项；standard 输出格式保持原样。
-宿主可让不同入口分别使用两种配置，共用同一份 Vault 依赖与写入 store；
+默认 `standard` 和 `text` 配置都保留 15 个工具，操作语义相同。
+宿主可让不同入口分别使用两种配置，共用同一份 Vault 依赖。
+同一条已认证连接需要跨入口保留读取记录时，复用同一个 `base.forConnection()` store。
+不同连接各自保留读取记录。普通 base store 只共享写入协调，不共享读取记录。
 HTTP 路由和认证由外部适配器负责。标准 stdio 使用默认配置。
 既有 `enableTextRead: true` 保持兼容，可在默认配置下单独追加正文读取工具并保留单块 JSON 契约；
 在 text 配置下不会重复注册。
 详见 [可选文本读取](README.md#optional-text-only-reading)。
+
+### 顺着链接阅读与正反向查询
+
+假设 `notes/A.md` 写有 `[[notes/B#Decision|这次决定]]`，可以先列出它的正向链接，
+再跟读选中的章节，最后反查谁也提到了该章节。
+
+```text
+reference_query({"direction":"outgoing","source":{"path":"notes/A.md"}})
+vault_read({"link":"[[notes/B#Decision|这次决定]]","sourcePath":"notes/A.md"})
+reference_query({"scope":{"directory":"notes","recursive":true},"target":{"path":"notes/B.md","heading":["Decision"]}})
+```
+
+正向结果的 `links` 只表示源文实际写过的提及，保留原文、位置和来源版本，
+不读取邻居或确认目标存在。同一目标出现两次就保留两处。选择支持的 Wikilink 后，
+把 `raw` 交给 `vault_read` 或 `vault_read_text` 的 `link`，把来源路径交给 `sourcePath`。
+原有反查的 `scope` 和 `target` 调用保持兼容，只把 `matches` 当作已确认引用，
+`uncertain` 可能含与目标无关的项目。按行号可以回到每次提及时的语境。
+
+`link` 与 `path` 二选一。相对链接 `[[./B]]` 和同篇链接 `[[#Decision]]` 需要显式的
+`sourcePath`。链接入口支持显示名、标题层级和块，不与 `target` 或行号参数混用。
+短文件名需要完整的可见文件名清单，重名、清单不完整或锚点失败都会报错。
+只有返回目标全文才登记最终路径和版本，提取链接和局部读取不登记。
+
+stdio 已启用这两项能力。嵌入式宿主在现有安全读取器上接入 `readLink`，
+并在 `referenceQuery` 旁接入 `outgoingQuery`。两种显示方式共用相同接线，
+工具数量仍为 15 个，详见 [宿主接线示例](README.md#link-aware-hosts)。
 
 ## 快速开始
 
@@ -83,7 +125,7 @@ OBSIDIAN_VAULT_ROOT="$PWD/example-vault" node ./dist/stdio-main.js
 }
 ```
 
-连接后应能发现 **14 个工具**。第一次使用可以从：
+连接后应能发现 **15 个工具**。第一次使用可以从：
 
 ```text
 obsidian_help({"topic":"read"})
@@ -93,14 +135,24 @@ vault_read({"path":"Hello.md"})
 
 开始。
 
+## 自动核对和备份
+
+日常直接读写即可。整篇覆盖、删改章节、按段落序号修改、移动和删除前先阅读全文。移动要覆盖目标时，目标也要先读。每次写入成功都会清掉这条连接对相应文件的读取记录。搜索、目录、局部读取和回执不会刷新记录。多窗口共用一条连接时，最近一次全文读取可能来自另一个窗口。
+
+连续追加、唯一原文替换、按明确位置纯插入可以直接在当前文件上执行。原文需要精确且唯一命中。覆盖或删除会先保留旧内容，备份失败就停止操作。纯追加不留副本。启动时及之后每天清理超过 30 天的 MCP 备份，保留恰好 30 天的备份。详见[版本管理和离线恢复](docs/managed-versions.md)。
+
+日常结果不显示版本号，工具列表也不展示版本参数。如需指定版本，查看 `obsidian_help({"topic":"versions"})`。高级调用可传 `includeVersion: true` 取得版本，写入可主动传 `ifMatch` 或 `ifMatchGuard`，两者不能同传。对依赖旧工具列表参数和回执的宿主，可设 `OBSIDIAN_VERSION_MODE=legacy` 使用当前程序的显式版本兼容模式，该模式不生成或维护托管备份。
+
 ## 几个重要边界
 
 - **PDF intentionally unsupported。** `vault_read_binary` 不负责 PDF 阅读或交付；请使用客户端自己的原生附件能力。
 - stdio 核心本身不提供远程认证、同步或公网 transport；这些属于外部 deployment adapter。
 - MCP 不伪造 Obsidian Desktop 的 link graph。需要引用关系时使用有界的 `reference_query`。
 - 真正的读 / 写 / 删除权限由部署环境的 user / group / ACL / mount / container 权限决定。
-- 修改已有文件前取得最新 `versionGuard`，原样作为 `ifMatchGuard` 提交；也可继续将完整 `version` 作为 `ifMatch`，两者不能同传。短 guard 固定为 16 位小写十六进制，取自同次原始字节 SHA-256 的前 64 bit；无需客户端截取，也没有会话、缓存或租约。它有低概率碰撞，不等价于完整 SHA-256 的碰撞强度；需要更强保护时使用完整 `ifMatch`。首次匹配后，操作内部仍以完整版本复核。冲突后重新读取和判断，不自动重试 mutation。
-- `vault_replace_text` 接受 `path`、`oldText`、`newText`，以及 `ifMatch`／`ifMatchGuard` 二选一。旧字符串必须非空且在整个文件中精确、区分大小写地唯一命中（重叠命中也计数）；新字符串为空表示删除，相同则拒绝。请从整文件 `vault_read` 返回的 `content` 原样截取旧文本，并使用同次读取的版本或 guard，不要把归一化后的 heading 读取结果当作原文。
+- 发现冲突后重新阅读，核对需要保留的内容。服务不会盲目重试。
+- 按行读取用 `vault_read({"path":"note.md","startLine":37})`，连续多行再加 `endLine`，含首尾两行。行号与搜索一致，从 1 起，计入文件头和空行。`result` 保留原始行间换行，省略所选末行的行尾换行。不能同时指定章节、块或属性。行号越界会报错，按行读取不计作全文读取。
+- `vault_replace_text` 日常只需 `path`、`oldText`、`newText`。旧字符串必须非空且在整个文件中精确、区分大小写地唯一命中，重叠命中也计数。新字符串为空表示删除，相同则拒绝。可从全文 `content` 或按行读取的 `result` 原样截取旧文本。
+- 没有精确命中时，若能定位一处疑似漏字、多字或错字，`error.details.difference` 给出行列号和 `provided`、`actual` 两段短对照。候选不唯一或把握不足时省略对照。失败不会修改文件，核对后再决定是否重试。
 - 精确替换不经过 Markdown parser，但整文件 `vault_read` 仍会解析 frontmatter；它不构成坏 YAML 的恢复流程。两个替换字符串的 UTF-8 字节总量上限为 4 MiB，旧、新文件另受 store 文本预算约束；不做换行、BOM 或 Unicode 归一化，不提供范围、序号、全部替换、正则、模糊匹配或批处理选项。
 - 写入、追加、patch 和精确替换的回执含 `beforeSizeBytes` 与写后 `sizeBytes`，用 `created` 区分原本缺失和空文件；精确替换再返回 `replacementCount: 1`。这些回执不保证结构或编辑意图正确，必要时仍应检查保存后的内容或 document map。
 

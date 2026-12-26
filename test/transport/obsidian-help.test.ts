@@ -427,7 +427,7 @@ async function createExampleClient(t: TestContext, options: VaultMcpServerOption
 async function openClient(t: TestContext, dependencies: VaultMcpServerDependencies,
   options: VaultMcpServerOptions = {}): Promise<Client> {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const handle = serveStdio(() => createVaultMcpServer(dependencies, options), { transport: serverTransport });
+  const handle = serveStdio(() => createVaultMcpServer(dependencies, { versionMode: "legacy", ...options }), { transport: serverTransport });
   const client = new Client({ name: "help-test", version: "1.0.0" });
   t.after(async () => { try { await client.close(); } finally { await handle.close(); } });
   await client.connect(clientTransport);

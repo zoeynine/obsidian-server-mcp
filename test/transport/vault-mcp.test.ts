@@ -1043,6 +1043,7 @@ async function createHarness(t: TestContext, overrides: HarnessOverrides = {}): 
       ...(mutations === undefined ? {} : { mutations }),
     },
     { transport: serverTransport },
+    { versionMode: "legacy" },
   );
   const client = new Client({ name: "test-client", version: "1.0.0" });
 

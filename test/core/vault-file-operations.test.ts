@@ -6,6 +6,8 @@ import { VaultPathError, VaultPathSandbox } from "../../src/core/path/vault-path
 import { computeContentVersion, getVersionGuard, VersionConflictError, VersionGuardConflictError } from "../../src/core/version/content-version.js";
 import { VaultMutationError, VaultMutationStore } from "../../src/core/mutation/vault-mutations.js";
 import { nativeMutationIO, type MutationIO } from "../../src/core/mutation/mutation-io.js";
+import { deleteVaultFile, moveVaultFile } from "../../src/core/mutation/file-operations.js";
+import { VaultBackups } from "../../src/core/version/vault-backups.js";
 import { listVaultFiles, listVaultTags, readVaultDocument, searchVaultQuery } from "../../src/core/index.js";
 
 async function fixture(t: TestContext, io: MutationIO = nativeMutationIO) {
@@ -27,6 +29,120 @@ function deferred() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
+function backupRecorder(t: TestContext, sandbox: VaultPathSandbox,
+  beforeSave?: (relative: string, bytes: Uint8Array) => Promise<void>) {
+  const backups = new VaultBackups(sandbox);
+  const saved: { path: string; bytes: Buffer }[] = [];
+  t.mock.method(backups, "save", async (relative: string, bytes: Uint8Array) => {
+    await beforeSave?.(relative, bytes);
+    saved.push({ path: relative, bytes: Buffer.from(bytes) });
+  });
+  return { backups, saved };
+}
+
+test("managed moves and deletions require a reviewed source before creating backups", async t => {
+  const f = await fixture(t);
+  const policy = backupRecorder(t, f.sandbox);
+  await writeFile(path.join(f.vault, "source.md"), "current");
+  await assert.rejects(moveVaultFile(f.sandbox, "source.md", "new.md", {}, nativeMutationIO, policy), code("if_match_required"));
+  await assert.rejects(moveVaultFile(f.sandbox, "source.md", "source.md", {}, nativeMutationIO, policy), code("if_match_required"));
+  await assert.rejects(deleteVaultFile(f.sandbox, "source.md", {}, nativeMutationIO, policy), code("if_match_required"));
+  const stale = { ifMatchGuard: getVersionGuard(computeContentVersion("old")) };
+  await assert.rejects(moveVaultFile(f.sandbox, "source.md", "new.md", stale, nativeMutationIO, policy), VersionGuardConflictError);
+  await assert.rejects(deleteVaultFile(f.sandbox, "source.md", stale, nativeMutationIO, policy), VersionGuardConflictError);
+  assert.deepEqual(policy.saved, []);
+  assert.deepEqual(await readdir(f.vault), ["source.md"]);
+  assert.equal(await readFile(path.join(f.vault, "source.md"), "utf8"), "current");
+});
+
+test("managed trash and permanent deletion save exact binary bytes before removing the source", async t => {
+  for (const permanent of [false, true]) await t.test(String(permanent), async t => {
+    const f = await fixture(t);
+    const bytes = Buffer.from([0, 255, 254, 13, 10]);
+    const file = path.join(f.vault, "asset.png");
+    await writeFile(file, bytes);
+    const policy = backupRecorder(t, f.sandbox, async (relative, original) => {
+      assert.equal(relative, "asset.png");
+      assert.deepEqual(original, bytes);
+      assert.deepEqual(await readFile(file), bytes);
+    });
+    const version = computeContentVersion(bytes);
+    const condition = permanent ? { ifMatchGuard: getVersionGuard(version) } : { ifMatch: version };
+    const result = await deleteVaultFile(f.sandbox, "asset.png", { permanent, ...condition }, nativeMutationIO, policy);
+    assert.equal(result.permanent, permanent);
+    assert.deepEqual(policy.saved, [{ path: "asset.png", bytes }]);
+    await missing(file);
+    if (!result.permanent) assert.deepEqual(await readFile(path.join(f.vault, result.trashPath)), bytes);
+  });
+});
+
+test("managed moves back up only a reviewed overwritten destination and preserve its original bytes", async t => {
+  const f = await fixture(t);
+  const source = Buffer.from([0, 255, 1]);
+  const destination = Buffer.from([254, 0, 13, 10]);
+  const sourceFile = path.join(f.vault, "source.png"), targetFile = path.join(f.vault, "target.png");
+  const condition = { ifMatch: computeContentVersion(source), allowOverwrite: true };
+  const policy = backupRecorder(t, f.sandbox, async (relative, bytes) => {
+    assert.equal(relative, "target.png");
+    assert.deepEqual(bytes, destination);
+    assert.deepEqual(await readFile(sourceFile), source);
+    assert.deepEqual(await readFile(targetFile), destination);
+  });
+  await writeFile(sourceFile, source);
+  await moveVaultFile(f.sandbox, "source.png", "new.png", condition, nativeMutationIO, policy);
+  assert.deepEqual(policy.saved, []);
+  await rename(path.join(f.vault, "new.png"), sourceFile);
+  const expected = { ...policy, destinationVersion: computeContentVersion(destination) };
+  await assert.rejects(moveVaultFile(f.sandbox, "source.png", "target.png", condition, nativeMutationIO, expected), code("target_changed"));
+  await writeFile(targetFile, destination);
+  await assert.rejects(moveVaultFile(f.sandbox, "source.png", "target.png", { ifMatch: condition.ifMatch }, nativeMutationIO, expected), code("destination_exists"));
+  await assert.rejects(moveVaultFile(f.sandbox, "source.png", "target.png", condition, nativeMutationIO, policy), code("if_match_required"));
+  await assert.rejects(moveVaultFile(f.sandbox, "source.png", "target.png", condition, nativeMutationIO,
+    { ...policy, destinationVersion: computeContentVersion("stale") }), VersionConflictError);
+  assert.deepEqual(policy.saved, []);
+  await moveVaultFile(f.sandbox, "source.png", "target.png", condition, nativeMutationIO, expected);
+  assert.deepEqual(policy.saved, [{ path: "target.png", bytes: destination }]);
+  await missing(sourceFile);
+  assert.deepEqual(await readFile(targetFile), source);
+});
+
+test("managed moves keep a raced-in new destination when overwrite was allowed without a destination read", async t => {
+  const f = await fixture(t);
+  const policy = backupRecorder(t, f.sandbox);
+  await writeFile(path.join(f.vault, "source.md"), "source");
+  const io = { ...nativeMutationIO, link: async (source: string, target: string) => {
+    await writeFile(target, "raced-in", { flag: "wx" });
+    await nativeMutationIO.link(source, target);
+  } };
+  await assert.rejects(moveVaultFile(f.sandbox, "source.md", "target.md",
+    { ifMatch: computeContentVersion("source"), allowOverwrite: true }, io, policy), code("destination_exists"));
+  assert.equal(await readFile(path.join(f.vault, "source.md"), "utf8"), "source");
+  assert.equal(await readFile(path.join(f.vault, "target.md"), "utf8"), "raced-in");
+  assert.deepEqual(policy.saved, []);
+});
+
+test("managed operations stop on a failed backup and recheck files changed during a successful backup", async t => {
+  for (const operation of ["trash", "permanent", "move"] as const) await t.test(operation, async t => {
+    const f = await fixture(t);
+    const sourceFile = path.join(f.vault, "source.md"), targetFile = path.join(f.vault, "target.md");
+    await writeFile(sourceFile, "source"); await writeFile(targetFile, "target");
+    const backups = new VaultBackups(f.sandbox);
+    const policy = { backups, destinationVersion: computeContentVersion("target") };
+    const save = t.mock.method(backups, "save", async () => { throw new Error("backup unavailable"); });
+    const run = () => operation === "move"
+      ? moveVaultFile(f.sandbox, "source.md", "target.md", { ifMatch: computeContentVersion("source"), allowOverwrite: true }, nativeMutationIO, policy)
+      : deleteVaultFile(f.sandbox, "source.md", { ifMatch: computeContentVersion("source"), permanent: operation === "permanent" }, nativeMutationIO, policy);
+    await assert.rejects(run(), /backup unavailable/u);
+    assert.deepEqual(await readdir(f.vault), ["source.md", "target.md"]);
+    assert.equal(await readFile(sourceFile, "utf8"), "source");
+    assert.equal(await readFile(targetFile, "utf8"), "target");
+    const changingFile = operation === "move" ? targetFile : sourceFile;
+    save.mock.mockImplementation(async () => { await writeFile(changingFile, "external edit"); });
+    await assert.rejects(run(), VersionConflictError);
+    assert.equal(await readFile(changingFile, "utf8"), "external edit");
+    if (operation === "move") assert.equal(await readFile(sourceFile, "utf8"), "source");
+  });
+});
 
 test("move follows pinned destination normalization, directory suffix, overwrite flag and OK shape", async t => {
   const f = await fixture(t);

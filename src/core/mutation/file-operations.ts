@@ -6,6 +6,7 @@ import type { VaultPathSandbox, VaultRelativePath } from "../path/vault-path.js"
 import { MAX_VAULT_DOCUMENT_BYTES } from "../file/read-vault-document.js";
 import { assertVersionPrecondition, parseVersionPrecondition, type ContentVersion,
   type VersionPrecondition, type VersionPreconditionInput } from "../version/content-version.js";
+import type { VaultBackups } from "../version/vault-backups.js";
 import { withPathLock, withPathLocks } from "./path-lock.js";
 import { checkDirectories, ensureParentDirectories, hasCode, parentPath, sameIdentity, sameSnapshot } from "./filesystem-checks.js";
 import { changed, VaultMutationError } from "./mutation-errors.js";
@@ -16,15 +17,24 @@ export type VaultDeleteResult = { readonly message: "OK"; readonly path: VaultRe
   { readonly permanent: true } | { readonly permanent: false; readonly trashPath: string });
 export interface VaultMoveOptions extends VersionPreconditionInput { readonly allowOverwrite?: boolean }
 export interface VaultMoveResult { readonly message: "OK"; readonly oldPath: VaultRelativePath; readonly newPath: VaultRelativePath }
+/** Trusted caller supplies a reviewed source condition and, for replacement,
+ * the destination version. Ordinary callers retain Local REST behavior. */
+export interface VaultFileOperationPolicy {
+  readonly backups: VaultBackups;
+  readonly destinationVersion?: ContentVersion;
+}
 
 /** Filesystem move with Local REST destination/overwrite semantics. The headless
  * backend cannot perform Desktop link/history updates. No copy fallback/retry.
  */
 export async function moveVaultFile(sandbox: VaultPathSandbox, inputPath: string, destination: string,
-  options: VaultMoveOptions = {}, io: MutationIO = nativeMutationIO): Promise<VaultMoveResult> {
+  options: VaultMoveOptions = {}, io: MutationIO = nativeMutationIO, policy?: VaultFileOperationPolicy): Promise<VaultMoveResult> {
   const source = sandbox.parse(inputPath);
   const target = sandbox.parseMoveDestination(source, destination);
   const precondition = parseVersionPrecondition(options);
+  if (policy && !precondition) throw new VaultMutationError("if_match_required", "Read the source again before moving it", { path: source });
+  const destinationPrecondition = policy?.destinationVersion === undefined
+    ? undefined : parseVersionPrecondition({ ifMatch: policy.destinationVersion });
   const allowOverwrite = options.allowOverwrite ?? false;
   return withPathLocks(sandbox.root, [source, target], async () => {
     // Upstream treats an identical path as a no-op, even if it is missing.
@@ -38,21 +48,30 @@ export async function moveVaultFile(sandbox: VaultPathSandbox, inputPath: string
     // Guard admission pins the full hash for every subsequent byte recheck.
     const pinned: VersionPrecondition | undefined = initial.version === undefined
       ? undefined : { kind: "version", value: initial.version };
-    const previousTarget = await optionalSnapshot(sandbox, target);
+    const previousTarget = await optionalSnapshot(sandbox, target, destinationPrecondition, policy !== undefined);
     if (previousTarget && !allowOverwrite) throw new VaultMutationError("destination_exists", "Destination already exists", { path: source, destination: target });
+    if (policy) {
+      if (previousTarget && !destinationPrecondition) {
+        throw new VaultMutationError("if_match_required", "Read the destination before replacing it", { path: source, destination: target });
+      }
+      if (!previousTarget && destinationPrecondition) throw changed(target);
+      if (previousTarget) await policy.backups.save(target, previousTarget.bytes!);
+    }
     const sourceParent = await sandbox.resolve(parentPath(source), { allowRoot: true, mustExist: true });
     const sourceParentStats = await lstat(sourceParent.absolutePath, { bigint: true });
     const targetParents = await ensureParentDirectories(sandbox, target);
     const finalSource = await snapshot(sandbox, source, pinned);
     if (!sameSnapshot(initial.stats, finalSource.stats)) throw changed(source);
-    const currentTarget = await optionalSnapshot(sandbox, target);
+    const targetPin: VersionPrecondition | undefined = previousTarget?.version === undefined
+      ? undefined : { kind: "version", value: previousTarget.version };
+    const currentTarget = await optionalSnapshot(sandbox, target, targetPin);
     if (previousTarget ? !currentTarget || !sameSnapshot(previousTarget.stats, currentTarget.stats) : currentTarget !== undefined) throw changed(target);
     await sandbox.resolve(parentPath(source), { allowRoot: true, mustExist: true });
     if (!sameIdentity(sourceParentStats, await lstat(sourceParent.absolutePath, { bigint: true }))) throw changed(source);
     await checkDirectories(targetParents, target);
     const resolvedTarget = await sandbox.resolve(target, { rejectNameAliases: true });
     try {
-      if (allowOverwrite) {
+      if (allowOverwrite && (!policy || previousTarget)) {
         // Rename replaces the destination atomically, without unlinking it first.
         await io.rename(finalSource.absolutePath, resolvedTarget.absolutePath);
       } else {
@@ -102,14 +121,16 @@ export async function moveVaultFile(sandbox: VaultPathSandbox, inputPath: string
  * delete-current-path behavior. No automatic retry or link/backlink rewriting.
  */
 export async function deleteVaultFile(sandbox: VaultPathSandbox, inputPath: string,
-  options: VaultDeleteOptions = {}, io: MutationIO = nativeMutationIO): Promise<VaultDeleteResult> {
+  options: VaultDeleteOptions = {}, io: MutationIO = nativeMutationIO, policy?: VaultFileOperationPolicy): Promise<VaultDeleteResult> {
   const relative = sandbox.parse(inputPath);
   const permanent = options.permanent ?? false;
   const precondition = parseVersionPrecondition(options);
+  if (policy && !precondition) throw new VaultMutationError("if_match_required", "Read the file again before deleting it", { path: relative });
   return withPathLock(sandbox.root, relative, async () => {
-    const initial = await snapshot(sandbox, relative, precondition);
+    const initial = await snapshot(sandbox, relative, precondition, 1n, policy !== undefined);
     const pinned: VersionPrecondition | undefined = initial.version === undefined
       ? undefined : { kind: "version", value: initial.version };
+    if (policy) await policy.backups.save(relative, initial.bytes!);
     const parentRelative = parentPath(relative);
     const parent = await sandbox.resolve(parentRelative, { allowRoot: true });
     const parentStats = await lstat(parent.absolutePath, { bigint: true });
@@ -173,12 +194,14 @@ export async function deleteVaultFile(sandbox: VaultPathSandbox, inputPath: stri
   });
 }
 
-async function optionalSnapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath) {
-  try { return await snapshot(sandbox, relative, undefined); }
+async function optionalSnapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath,
+  precondition?: VersionPrecondition, retainBytes = false) {
+  try { return await snapshot(sandbox, relative, precondition, 1n, retainBytes); }
   catch (error) { if (error instanceof VaultMutationError && error.code === "not_found") return undefined; throw error; }
 }
 
-async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, precondition: VersionPrecondition | undefined, links = 1n) {
+async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, precondition: VersionPrecondition | undefined,
+  links = 1n, retainBytes = false) {
   const resolved = await sandbox.resolve(relative, { rejectNameAliases: true });
   let stats: BigIntStats;
   try { stats = await lstat(resolved.absolutePath, { bigint: true }); }
@@ -188,6 +211,7 @@ async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, 
   }
   if (!stats.isFile() || stats.nlink !== links) throw new VaultMutationError("unsafe_target", "Operation requires a regular file without additional hard links; folders are not supported", { path: relative });
   let version: ContentVersion | undefined;
+  let bytes: Buffer | undefined;
   if (precondition) {
     if (stats.size > BigInt(MAX_VAULT_DOCUMENT_BYTES)) throw new VaultMutationError("too_large", "Version-checked file operations are limited to 64 MiB", { path: relative });
     const handle = await open(resolved.absolutePath, constants.O_RDONLY |
@@ -196,6 +220,7 @@ async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, 
       if (!sameSnapshot(stats, await handle.stat({ bigint: true }))) throw changed(relative);
       const hash = createHash("sha256");
       const chunk = Buffer.allocUnsafe(64 * 1024);
+      const chunks: Buffer[] = [];
       let total = 0;
       for (;;) {
         const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
@@ -203,13 +228,15 @@ async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, 
         total += bytesRead;
         if (total > MAX_VAULT_DOCUMENT_BYTES) throw new VaultMutationError("too_large", "Version-checked file operations are limited to 64 MiB", { path: relative });
         hash.update(chunk.subarray(0, bytesRead));
+        if (retainBytes) chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
       }
       if (!sameSnapshot(stats, await handle.stat({ bigint: true }))) throw changed(relative);
       version = `sha256:${hash.digest("hex")}` as ContentVersion;
       assertVersionPrecondition(version, precondition);
+      if (retainBytes) bytes = Buffer.concat(chunks, total);
     } finally { await handle.close(); }
   }
   await sandbox.resolve(relative, { mustExist: true, rejectNameAliases: true });
   if (!sameSnapshot(stats, await lstat(resolved.absolutePath, { bigint: true }))) throw changed(relative);
-  return { absolutePath: resolved.absolutePath, stats, version };
+  return { absolutePath: resolved.absolutePath, stats, version, bytes };
 }

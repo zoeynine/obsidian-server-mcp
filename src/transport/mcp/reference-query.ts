@@ -1,9 +1,12 @@
 import type { McpServer, CallToolResult } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { REFERENCE_LIMITS, ReferenceQueryError, type ReferenceQueryInput, type ReferenceQueryResult } from "../../core/reference/types.js";
+import type { OutgoingQueryInput, OutgoingQueryResult } from "../../core/reference/outgoing.js";
+import type { ContentVersion } from "../../core/version/content-version.js";
 import { toKnownVaultReadToolErrorPayload } from "./vault-read-errors.js";
 export const REFERENCE_QUERY_TOOL_NAME = "reference_query";
 export type ReferenceQueryUseCase = (input: ReferenceQueryInput) => Promise<ReferenceQueryResult>;
+export type OutgoingQueryUseCase = (input: OutgoingQueryInput) => Promise<OutgoingQueryResult>;
 const scope = z.object({ directory: z.string(), recursive: z.boolean() }).strict();
 const target = z.object({ path: z.string(), heading: z.array(z.string().min(1).max(1024)).min(1).max(32).optional(),
   block: z.string().regex(/^[a-zA-Z0-9-]+$/u).optional() }).strict();
@@ -24,18 +27,61 @@ const output = z.object({ target: z.union([
     offsetUnit: z.literal("utf16"), positionBase: z.literal(1), sourcesScanned: z.number().int().nonnegative(),
     entriesVisited: z.number().int().nonnegative(), bytesRead: z.number().int().nonnegative(), excluded: z.array(z.string()) }).strict(),
   matches: z.array(occurrence), uncertain: z.array(occurrence) }).strict();
+const compactOccurrence = occurrence.extend({ source: occurrence.shape.source.omit({ version: true, versionGuard: true }) }).strict();
+const compactOutput = output.extend({ target: target.extend(targetStatus).strict(),
+  matches: z.array(compactOccurrence), uncertain: z.array(compactOccurrence) }).strict();
+const managedOutput = z.union([compactOutput, output]);
+const input = z.object({ scope, target, resolutionScope: scope.optional(), ...limits }).strict();
+const advancedInput = input.extend({ includeVersion: z.boolean().optional() })
+  .meta({ properties: z.toJSONSchema(input, { io: "input" }).properties });
+const source = z.object({ path: z.string() }).strict();
+const outgoingInput = z.object({ direction: z.literal("outgoing"), source,
+  maxFileBytes: limits["maxFileBytes"]!, maxResults: limits["maxResults"]!, maxOutputBytes: limits["maxOutputBytes"]! }).strict();
+const directional = input.partial({ scope: true, target: true })
+  .extend({ direction: z.literal("outgoing").optional(), source: source.optional() });
+const branches = [
+  { required: ["scope", "target"], not: { anyOf: ["direction", "source"].map(key => ({ required: [key] })) } },
+  { required: ["direction", "source"], not: { anyOf: ["scope", "target", "resolutionScope", "maxEntries", "maxFiles", "maxTotalBytes"]
+    .map(key => ({ required: [key] })) } },
+];
+function directionalInput(managed: boolean) {
+  const schema = managed ? directional.extend({ includeVersion: z.boolean().optional() }) : directional;
+  return schema.superRefine((args, context) => {
+    const { includeVersion: _includeVersion, ...query } = args as Record<string, unknown>;
+    const parsed = (query["direction"] === "outgoing" ? outgoingInput : input).safeParse(query);
+    if (!parsed.success) for (const issue of parsed.error.issues) {
+      context.addIssue({ code: "custom", message: issue.message, path: issue.path });
+    }
+  }).meta({ properties: z.toJSONSchema(directional, { io: "input" }).properties, oneOf: branches });
+}
+const outgoingOutput = z.object({ direction: z.literal("outgoing"), source: source.extend({ version, versionGuard }),
+  links: z.array(occurrence.omit({ source: true, status: true, reason: true, destination: true, candidates: true })) }).strict();
+const compactOutgoingOutput = outgoingOutput.extend({ source });
+const directionalOutput = z.union([output, outgoingOutput]);
+const managedDirectionalOutput = z.union([compactOutput, output, compactOutgoingOutput, outgoingOutput]);
 
-export function registerReferenceQuery(server: McpServer, run: ReferenceQueryUseCase, textOnly = false): void {
+export function registerReferenceQuery(server: McpServer, run: ReferenceQueryUseCase, textOnly = false,
+  managed?: { rememberBinary(path: string, version: ContentVersion): void }, outgoing?: OutgoingQueryUseCase): void {
   server.registerTool(REFERENCE_QUERY_TOOL_NAME, {
-    description: "Find references to a file/heading/block within explicit source and resolution scopes. Read-only; returns matches plus uncertainties and exact source versions. Outside-scope incoming links remain unknown. See help topic references.",
-    inputSchema: z.object({ scope, target, resolutionScope: scope.optional(), ...limits }).strict(),
-    ...(textOnly ? {} : { outputSchema: output }),
+    description: "Find references to a file/heading/block within explicit source and resolution scopes. Read-only; returns matches plus uncertainties" +
+      (managed ? "" : " and exact source versions") + ". Outside-scope incoming links remain unknown. See help topic references." +
+      (outgoing ? ' Supply direction "outgoing" and source.path to list links mentioned in one file. Destinations are not checked.' : ""),
+    inputSchema: outgoing ? directionalInput(Boolean(managed)) : managed ? advancedInput : input,
+    ...(textOnly ? {} : { outputSchema: outgoing ? managed ? managedDirectionalOutput : directionalOutput : managed ? managedOutput : output }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async (args): Promise<CallToolResult> => {
+  }, async (args: unknown): Promise<CallToolResult> => {
     try {
-      const result = await run(args as unknown as ReferenceQueryInput);
-      if (textOnly) return { content: [{ type: "text", text: JSON.stringify(output.parse(result)) }] };
-      return { content: [], structuredContent: result as unknown as Record<string, unknown> };
+      const { includeVersion, ...query } = args as Record<string, unknown>;
+      if (outgoing && query["direction"] === "outgoing") {
+        const result = outgoingOutput.parse(await outgoing(query as unknown as OutgoingQueryInput));
+        const presented = managed && !includeVersion ? { ...result, source: { path: result.source.path } } : result;
+        return textOnly ? { content: [{ type: "text", text: JSON.stringify(presented) }] }
+          : { content: [], structuredContent: presented };
+      }
+      const result = await run(query as unknown as ReferenceQueryInput);
+      const presented = managed && !includeVersion ? withoutVersions(output.parse(result)) : textOnly ? output.parse(result) : result;
+      if (textOnly) return { content: [{ type: "text", text: JSON.stringify(presented) }] };
+      return { content: [], structuredContent: presented as unknown as Record<string, unknown> };
     }
     catch (error) {
       const payload = error instanceof ReferenceQueryError ? { error: { code: `reference_query.${error.code}`, message: error.message } }
@@ -43,4 +89,15 @@ export function registerReferenceQuery(server: McpServer, run: ReferenceQueryUse
       return { isError: true, content: [{ type: "text", text: JSON.stringify(payload) }] };
     }
   });
+}
+
+/** Remove protocol versions only. Paths, headings, hrefs and source text remain intact. */
+function withoutVersions(result: z.infer<typeof output>): z.infer<typeof compactOutput> {
+  const completeTarget: z.infer<typeof compactOutput>["target"] & { version?: string; versionGuard?: string } = result.target;
+  const { version, versionGuard, ...target } = completeTarget;
+  const compact = (item: z.infer<typeof occurrence>) => {
+    const { version, versionGuard, ...source } = item.source;
+    return { ...item, source };
+  };
+  return { ...result, target, matches: result.matches.map(compact), uncertain: result.uncertain.map(compact) };
 }

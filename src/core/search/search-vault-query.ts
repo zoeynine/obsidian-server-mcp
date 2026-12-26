@@ -1,4 +1,7 @@
+import { posix } from "node:path";
+import type { VaultDocumentReadResult } from "../file/read-vault-document.js";
 import {
+  parseVaultRelativePath,
   type VaultPathErrorCode,
   type VaultPathSandbox,
   type VaultRelativePath,
@@ -16,9 +19,10 @@ import {
   type VaultMarkdownDocumentReader,
   type VaultMarkdownScanBudgetName,
 } from "../traversal/scan-vault-markdown.js";
-import { toNoteJson, type JsonValue } from "../document/note-json.js";
+import { toNoteJson, VaultSemanticError, type JsonValue, type NoteJson } from "../document/note-json.js";
 import { validateQuery, QueryEvaluator } from "./json-logic-query.js";
 import { MAX_SEARCH_QUERY_OUTPUT_BYTES } from "./query-limits.js";
+import type { ContentMatches } from "./content-matches.js";
 import type { ContentVersion, VersionGuard } from "../version/content-version.js";
 
 export const DEFAULT_SEARCH_QUERY_MAX_ENTRIES =
@@ -43,6 +47,9 @@ export const MAX_SEARCH_QUERY_STRING_LENGTH = 1_024;
 export interface SearchVaultQueryOptions {
   /** Scan only this directory; omission retains the recursive whole-Vault scan. */
   readonly scope?: { readonly directory: string; readonly recursive: boolean };
+  /** Host-only paths whose automatic excerpts are omitted on recursive root scans.
+   * Does not filter files or change the value requested by the expression. */
+  readonly wholeVaultPreviewExclusions?: readonly string[];
   /** Global count of all child filesystem entries observed during traversal. */
   readonly maxEntries?: number;
   /** Global count of regular `.md` files accepted for searching. */
@@ -55,7 +62,7 @@ export interface SearchVaultQueryOptions {
   readonly maxTotalBytes?: number;
 }
 
-export interface SearchVaultQueryResultEntry {
+export interface SearchVaultQueryResultEntry extends Partial<ContentMatches> {
   /** Canonical Vault-relative path of the matched Markdown file. */
   readonly filename: VaultRelativePath;
   readonly result: JsonValue;
@@ -235,6 +242,10 @@ export async function searchVaultQuery(
 ): Promise<readonly SearchVaultQueryResultEntry[]> {
   validateQuery(query);
   const resolvedOptions = resolveOptions(options);
+  const scope = options.scope ?? { directory: "", recursive: true };
+  const exclusions = scope.directory === "" && scope.recursive
+    ? (options.wholeVaultPreviewExclusions ?? []).map(path => parseVaultRelativePath(path).normalize("NFC").toLowerCase())
+    : [];
   const results: SearchVaultQueryResultEntry[] = [];
   let resultCount = 0;
   let resultBytes = 0;
@@ -262,7 +273,10 @@ export async function searchVaultQuery(
           new VaultSearchQueryUnsafeEntryNameError(directory, entryName, reason),
       },
       async (document) => {
-        const { result, bytes } = await evaluator.evaluate(toNoteJson(document));
+        const note = noteForSearch(document);
+        const key = exclusions.length ? note.path.normalize("NFC").toLowerCase() : "";
+        const includePreview = !exclusions.some(path => key === path || key.startsWith(path + "/"));
+        const { result, bytes, preview } = await evaluator.evaluate(note, includePreview);
         if (result === null) return;
         const guardBytes = Buffer.byteLength(`,"versionGuard":${JSON.stringify(document.versionGuard)}`, "utf8");
         resultBytes += bytes + Buffer.byteLength(document.path, "utf8") + 128 + guardBytes;
@@ -285,16 +299,34 @@ export async function searchVaultQuery(
           Object.freeze({
             filename: document.path,
             result,
+            ...preview,
             version: document.version,
             versionGuard: document.versionGuard,
           }),
         );
       },
-      options.scope,
+      scope,
     );
 
     return Object.freeze(results);
   } finally { await evaluator.close(); }
+}
+
+function noteForSearch(document: VaultDocumentReadResult): NoteJson {
+  try {
+    return toNoteJson(document);
+  } catch (error) {
+    if (!(error instanceof VaultSemanticError) ||
+        (error.code !== "invalid_frontmatter" && error.code !== "unsupported_yaml")) {
+      throw error;
+    }
+    // The scan can fail on a note outside the requested matches. Never echo parser input.
+    const reason = error.code === "invalid_frontmatter" ? "Invalid frontmatter" : "Unsupported YAML in frontmatter";
+    throw new VaultSemanticError(error.code,
+      `${reason}. Report the filename to the user for identification only. Do not read or repair the note.`,
+      { filename: posix.basename(document.path) },
+    );
+  }
 }
 
 function resolveOptions(

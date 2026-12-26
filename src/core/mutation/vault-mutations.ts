@@ -13,6 +13,7 @@ import { MAX_HEADING_INSERT_INPUT_BYTES, prepareHeadingInsertion, type PreparedH
 import { assertVersionMatch, assertVersionPrecondition, computeContentVersion, getVersionGuard, parseVersionPrecondition,
   type ContentVersion, type VersionGuard, type VersionPrecondition, type VersionPreconditionInput } from "../version/content-version.js";
 import { nativeMutationIO, type MutationIO } from "./mutation-io.js";
+import { VaultBackups } from "../version/vault-backups.js";
 import { withPathLock } from "./path-lock.js";
 import { checkDirectories, ensureParentDirectories, hasCode, sameIdentity, sameSnapshot } from "./filesystem-checks.js";
 import { changed, VaultMutationError } from "./mutation-errors.js";
@@ -45,6 +46,27 @@ export interface VaultHeadingInsertionResult extends VaultMutationResult {
 }
 interface Snapshot { readonly document: VaultDocumentReadResult; readonly stats: BigIntStats }
 
+// A local edit supplies its own target. A reviewed edit depends on the last
+// complete read made on this connection. Never use a fresh disk read for that.
+type Edit = "reviewed" | "append" | "insert" | "exact";
+const MAX_CONNECTION_READS = 1024;
+function additivePatch(input: unknown): boolean {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  const op = input as Record<string, unknown>;
+  return (op["operation"] === "prepend" || op["operation"] === "append") &&
+    (op["targetType"] === "heading" || op["targetType"] === "block") &&
+    op["within"] === undefined && op["destination"] === undefined &&
+    (op["scope"] === undefined || op["scope"] === "content" || op["scope"] === "markerAndContent");
+}
+
+// An additive patch may not silently reformat or remove existing bytes.
+function onlyInserted(before: string, after: string): boolean {
+  if (after.length < before.length) return false;
+  let start = 0;
+  while (start < before.length && before[start] === after[start]) start++;
+  return after.endsWith(before.slice(start));
+}
+
 /** Lightweight file operations. Deployment filesystem permissions decide access.
  * Parent identities are revalidated; directories must still be a trusted
  * namespace. Node path-based calls are not a cross-process directory lock/CAS.
@@ -53,10 +75,13 @@ export class VaultMutationStore {
   readonly #sandbox: VaultPathSandbox;
   readonly #io: MutationIO;
   readonly #maxBytes: number;
-  private constructor(sandbox: VaultPathSandbox, options: VaultMutationOptions) {
+  readonly #reads = new Map<VaultRelativePath, ContentVersion>();
+  readonly #backups?: VaultBackups;
+  private constructor(sandbox: VaultPathSandbox, options: VaultMutationOptions, backups?: VaultBackups) {
     this.#sandbox = sandbox;
     this.#io = options.io ?? nativeMutationIO;
     this.#maxBytes = options.maxBytes ?? DEFAULT_MAX_VAULT_DOCUMENT_BYTES;
+    if (backups) this.#backups = backups;
   }
   static async create(sandbox: VaultPathSandbox, options: VaultMutationOptions = {}): Promise<VaultMutationStore> {
     const maxBytes = options.maxBytes ?? DEFAULT_MAX_VAULT_DOCUMENT_BYTES;
@@ -67,19 +92,64 @@ export class VaultMutationStore {
     return new VaultMutationStore(sandbox, options);
   }
 
+  /** Reuse the returned store for one trusted connection only.
+   * Direct core callers retain the original explicit precondition contract. */
+  forConnection(): VaultMutationStore {
+    return new VaultMutationStore(this.#sandbox, { io: this.#io, maxBytes: this.#maxBytes },
+      this.#backups ?? new VaultBackups(this.#sandbox));
+  }
+  get managed(): boolean { return this.#backups !== undefined; }
+  startBackupMaintenance(): () => void {
+    if (!this.#backups) throw new VaultMutationError("invalid_configuration", "Backup maintenance requires a managed store");
+    return this.#backups.start();
+  }
+  rememberRead(inputPath: string, version: ContentVersion): void {
+    if (!this.managed) return;
+    const key = this.#sandbox.parse(inputPath);
+    this.#reads.delete(key);
+    if (this.#reads.size >= MAX_CONNECTION_READS) this.#reads.delete(this.#reads.keys().next().value!);
+    this.#reads.set(key, version);
+  }
+  /** An explicit whole-file read confirmed that this path is now absent.
+   * Creation can proceed, but a file that appears meanwhile remains protected. */
+  forgetMissing(inputPath: string): void {
+    this.#reads.delete(this.#sandbox.parse(inputPath));
+  }
+  #review(path: VaultRelativePath, explicit?: VersionPrecondition): VersionPrecondition | undefined {
+    if (explicit) return explicit;
+    const value = this.#reads.get(path);
+    return value ? { kind: "version", value } : undefined;
+  }
+
   async write(inputPath: string, content: string, options: VersionPreconditionInput = {}): Promise<VaultMutationResult> {
     this.#validateText(inputPath, content);
-    return this.#mutate(inputPath, parseVersionPrecondition(options), false, () => ({ content, warnings: [] }));
+    return this.#mutate(inputPath, parseVersionPrecondition(options), false, "reviewed", () => ({ content, warnings: [] }));
   }
   async move(inputPath: string, destination: string, options: VaultMoveOptions = {}): Promise<VaultMoveResult> {
-    return moveVaultFile(this.#sandbox, inputPath, destination, options, this.#io);
+    if (!this.#backups) return moveVaultFile(this.#sandbox, inputPath, destination, options, this.#io);
+    const source = this.#sandbox.parse(inputPath);
+    const target = this.#sandbox.parseMoveDestination(source, destination);
+    const destinationVersion = this.#reads.get(target);
+    const condition = this.#review(source, parseVersionPrecondition(options));
+    const result = await moveVaultFile(this.#sandbox, source, destination,
+      { ...options, ...(condition?.kind === "version" && { ifMatch: condition.value }) }, this.#io,
+      { backups: this.#backups, ...(destinationVersion && { destinationVersion }) });
+    this.#reads.delete(source);
+    this.#reads.delete(target);
+    return result;
   }
   async delete(inputPath: string, options: VaultDeleteOptions = {}): Promise<VaultDeleteResult> {
-    return deleteVaultFile(this.#sandbox, inputPath, options, this.#io);
+    if (!this.#backups) return deleteVaultFile(this.#sandbox, inputPath, options, this.#io);
+    const source = this.#sandbox.parse(inputPath);
+    const condition = this.#review(source, parseVersionPrecondition(options));
+    const result = await deleteVaultFile(this.#sandbox, source,
+      { ...options, ...(condition?.kind === "version" && { ifMatch: condition.value }) }, this.#io, { backups: this.#backups });
+    this.#reads.delete(source);
+    return result;
   }
   async append(inputPath: string, content: string, options: VersionPreconditionInput = {}): Promise<VaultMutationResult> {
     this.#validateText(inputPath, content);
-    return this.#mutate(inputPath, parseVersionPrecondition(options), false, previous => ({
+    return this.#mutate(inputPath, parseVersionPrecondition(options), false, "append", previous => ({
       // Local REST 5.3.1 adds LF even when an existing file is empty.
       content: previous ? previous.content + (previous.content.endsWith("\n") ? "" : "\n") + content : content,
       warnings: [],
@@ -95,25 +165,25 @@ export class VaultMutationStore {
     const captured: unknown = JSON.parse(serialized);
     const precondition = captured && typeof captured === "object"
       ? parseVersionPrecondition(captured as VersionPreconditionInput) : undefined;
-    if (!precondition) {
+    if (!precondition && !this.managed) {
       throw new VaultMutationError("if_match_required", "vault_patch requires ifMatch or ifMatchGuard", { path: inputPath });
     }
-    return this.#mutate(inputPath, precondition, true, previous => {
-      const prepared = prepareVaultPatch(previous!, captured);
+    return this.#mutate(inputPath, precondition, true, additivePatch(captured) ? "insert" : "reviewed", previous => {
+      const prepared = prepareVaultPatch(previous!, precondition ? captured : { ...captured as object, ifMatch: previous!.version });
       return { content: prepared.document, warnings: prepared.warnings };
     });
   }
   async replaceText(inputPath: string, oldText: string, newText: string,
-    options: VersionPreconditionInput): Promise<VaultTextReplacementResult> {
+    options: VersionPreconditionInput = {}): Promise<VaultTextReplacementResult> {
     this.#sandbox.parse(inputPath);
     assertTextPath(inputPath);
     // Strings and the version are captured before waiting on the path lock.
     const precondition = parseVersionPrecondition(options ?? {});
-    if (!precondition) {
+    if (!precondition && !this.managed) {
       throw new VaultMutationError("if_match_required", "vault_replace_text requires ifMatch or ifMatchGuard", { path: inputPath });
     }
     assertTextReplacementInput(inputPath, oldText, newText);
-    const result = await this.#mutate(inputPath, precondition, true, previous => ({
+    const result = await this.#mutate(inputPath, precondition, true, "exact", previous => ({
       content: prepareTextReplacement(inputPath, previous!.content, oldText, newText),
       warnings: [],
     }));
@@ -129,10 +199,10 @@ export class VaultMutationStore {
     const captured: unknown = JSON.parse(serialized);
     const precondition = captured && typeof captured === "object"
       ? parseVersionPrecondition(captured as VersionPreconditionInput) : undefined;
-    if (!precondition) throw new VaultMutationError("if_match_required", "vault_insert_heading requires ifMatch or ifMatchGuard", { path: inputPath });
+    if (!precondition && !this.managed) throw new VaultMutationError("if_match_required", "vault_insert_heading requires ifMatch or ifMatchGuard", { path: inputPath });
     let prepared!: PreparedHeadingInsertion;
-    const result = await this.#mutate(inputPath, precondition, true, previous => {
-      prepared = prepareHeadingInsertion(previous!, captured);
+    const result = await this.#mutate(inputPath, precondition, true, "insert", previous => {
+      prepared = prepareHeadingInsertion(previous!, precondition ? captured : { ...captured as object, ifMatch: previous!.version });
       return { content: prepared.document, warnings: prepared.warnings };
     });
     // The callback verified this location before staging; report it only once
@@ -161,23 +231,36 @@ export class VaultMutationStore {
     return { document, stats: after };
   }
 
-  async #mutate(inputPath: string, precondition: VersionPrecondition | undefined, mustExist: boolean,
+  async #mutate(inputPath: string, explicit: VersionPrecondition | undefined, mustExist: boolean, edit: Edit,
     prepare: (previous: VaultDocumentReadResult | undefined) => { content: string; warnings: readonly Warning[] }): Promise<VaultMutationResult> {
     const relative = this.#sandbox.parse(inputPath);
     assertTextPath(inputPath);
+    const reviewed = this.#review(relative, explicit);
+    const precondition = edit === "reviewed" ? reviewed : explicit;
     return withPathLock(this.#sandbox.root, relative, async () => {
       const previous = await this.#snapshot(relative);
       if (previous) {
-        if (!precondition) throw new VaultMutationError("if_match_required", "Existing-file mutations require ifMatch or ifMatchGuard", { path: relative });
-        assertVersionPrecondition(previous.document.version, precondition);
+        if (precondition) assertVersionPrecondition(previous.document.version, precondition);
+        else if (!this.managed || edit === "reviewed") throw new VaultMutationError("if_match_required",
+          this.managed ? "Read the complete file on this connection before replacing it." : "Existing-file mutations require ifMatch or ifMatchGuard", { path: relative });
       } else {
         if (mustExist) throw new VaultDocumentNotFoundError(relative);
-        if (precondition) throw new VaultMutationError("version_conflict", "The versioned mutation target no longer exists", { path: relative });
+        if (reviewed) throw new VaultMutationError("version_conflict", "The versioned mutation target no longer exists", { path: relative });
       }
       const prepared = prepare(previous?.document);
       this.#validateText(relative, prepared.content);
       const bytes = Buffer.from(prepared.content, "utf8");
       const version = computeContentVersion(bytes);
+      if (previous && this.#backups && edit !== "append" && previous.document.version !== version) {
+        const prior = previous.document;
+        if (edit !== "insert" || !onlyInserted(prior.content, prepared.content)) {
+          if (edit === "insert") {
+            if (!reviewed) throw new VaultMutationError("if_match_required", "This edit changes existing text. Read the complete file first.", { path: relative });
+            assertVersionPrecondition(prior.version, reviewed);
+          }
+          await this.#backups.save(relative, Buffer.from(prior.content, "utf8"));
+        }
+      }
       const beforeSizeBytes = previous?.document.sizeBytes ?? 0;
       const parents = await ensureParentDirectories(this.#sandbox, relative);
       const destination = (await this.#sandbox.resolve(relative, { rejectNameAliases: true })).absolutePath;
@@ -229,6 +312,7 @@ export class VaultMutationStore {
           catch (error) { if (hasCode(error, "EEXIST")) throw changed(relative); throw error; }
         }
         published = true;
+        this.#reads.delete(relative);
       } catch (error) { failure = error; }
       try {
         if (file) await file.close();

@@ -16,7 +16,7 @@ async function fixture(t: TestContext) {
   const client = new Client({ name: "patch-stdio-test", version: "1.0.0" });
   t.after(async () => { try { await client.close(); } finally { await rm(root, { recursive: true, force: true }); } });
   await client.connect(new StdioClientTransport({ command: process.execPath,
-    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VAULT_ROOT: vault }, stderr: "pipe" }));
+    args: [path.resolve(".test-dist/src/stdio-main.js")], env: { OBSIDIAN_VERSION_MODE: "legacy", OBSIDIAN_VAULT_ROOT: vault }, stderr: "pipe" }));
   return { client, vault };
 }
 test("stdio heading replacement requires advertised confirmation and still enforces versioning", async t => {

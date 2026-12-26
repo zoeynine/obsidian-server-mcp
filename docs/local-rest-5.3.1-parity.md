@@ -29,14 +29,14 @@ has its own [bounded reference contract](reference-query.md). Stock stdio expose
 | Tool | Pinned Local REST contract | Filesystem implementation / deliberate boundary |
 | --- | --- | --- |
 | `vault_list` | Optional directory `path`; `{files: string[]}` with `/` on directory names | Same names and shape; accepts a directory suffix. Sorted, bounded, complete-or-error. Includes real empty directories; omits symlinks, special and protected entries. A nonexistent directory is an error. |
-| `vault_read` | Full NoteJson, or `targetType` + `target`, optional `scope` | Full filesystem-supported NoteJson plus exact-byte version and versionGuard. Targeted result uses `{path,version,versionGuard,result}` so scalar/array results have a stable object envelope. |
+| `vault_read` | Full NoteJson, or `targetType` + `target`, optional `scope` | Full filesystem-supported NoteJson plus exact-byte version and versionGuard. Targeted result uses `{path,version,versionGuard,result}`. The `startLine` and inclusive `endLine` extension uses the same envelope for raw source lines. |
 | `vault_get_document_map` | Nested `headings`, ordered `blocks`, `frontmatterFields`, `version` | Uses the pinned parser/projection, including duplicate addresses and setext headings. Adds path and versionGuard; replaces the six-hex parser hash with exact-byte SHA-256. The obsolete ATX-only parser is removed. |
 | `vault_write` | `path`, text `content`; creates parents and unconditionally overwrites | Implemented through the shared commit layer. Existing files require `ifMatch` or `ifMatchGuard`; no force bypass. Missing files reject a supplied token. |
 | `vault_append` | `path`, text `content`; creates missing file; existing content receives LF first unless it ends in LF | Implemented through the shared commit layer, including the existing-empty-file LF case. Existing files require `ifMatch` or `ifMatchGuard`; no transparent retries. |
 | `vault_patch` | One generic instruction with operation, scope, target and one payload carrier | Generic preparation plus shared atomic commit, required `ifMatch` or `ifMatchGuard`, no retries. Frontmatter operation table below is covered by fixtures. Never a specialized metadata tool. |
 | `vault_replace_text` | No pinned counterpart; independent server extension | `path`, `oldText`, `newText` and exactly one of `ifMatch` or `ifMatchGuard`. Whole-file literal, case-sensitive replacement of a unique nonempty old string in an existing text file; shared atomic commit and text limits, no parser or automatic retry. |
 | `vault_insert_heading` | No pinned counterpart; independent server extension | Exact parent/placement plus title and relative-heading body; server re-levels a subtree, checks that existing structure is unchanged, and uses the shared versioned atomic commit. See the tool manual for rejected boundary cases. |
-| `search_query` | JsonLogic evaluated against each Markdown NoteJson; retains the truthy result | Pinned engine, with filesystem-supported fields and safety limits. Core array of `{filename,result,version,versionGuard}`; MCP `{results:[...]}` avoids protocol-dependent root-array wrapping. |
+| `search_query` | JsonLogic evaluated against each Markdown NoteJson; retains the truthy result | Core entries keep `filename`, `result`, `version` and `versionGuard`. Optional `matches` and `moreLines` extend direct literal searches. MCP wraps entries in `{results:[...]}`. |
 | `tag_list` | `{tags:[{name,count}]}`; names omit `#`, nested parents included | Same shape; shares parsed properties with NoteJson. Existing conservative inline lexer, deterministic case folding and per-file counts remain filesystem approximations of the Desktop cache. |
 | `vault_move` | `path`, `destination`, optional `allowOverwrite` (false); `{message:"OK",oldPath,newPath}`; Desktop link/history updates | Same names, normalization, filename-preserving directory suffix, parent creation, overwrite flag and result. Optional source `ifMatch` or `ifMatchGuard`. Filesystem move only; no link/history updates and no refusal based on backlinks. Same-filesystem only; details below. |
 | `vault_delete` | `path`, optional `permanent` (false); `{message:"OK"}`; Desktop trash preference | Same names/default and permanent option. Default uses Vault-local `.trash`, without Desktop preference lookup. Adds path/permanent and recoverable trashPath receipt. Optional `ifMatch` or `ifMatchGuard`. Regular files only; directory gap described below. |
@@ -49,9 +49,10 @@ exposed by this server.
 
 `vault_replace_text` requires all four fields and rejects extra fields. It
 counts overlapping occurrences as separate matches. A missing match returns
-`vault_mutation.text_not_found` with `matchCount: 0`; multiple matches return
-`vault_mutation.ambiguous_text` with `matchCountAtLeast: 2`. The error does not
-expose source offsets or snippets. Expand the old string with surrounding
+`vault_mutation.text_not_found` with `matchCount: 0` and an optional bounded
+`difference` showing one likely character error. Multiple matches return
+`vault_mutation.ambiguous_text` with `matchCountAtLeast: 2` and no excerpts.
+Expand the old string with surrounding
 original text until it identifies one location. An empty new string deletes
 the match; equal strings return `vault_mutation.no_change` without writing.
 Replacement text is literal, including `$&` and `$1`.
@@ -63,8 +64,8 @@ apply no BOM, newline or Unicode normalization; unmatched bytes are preserved.
 There is no target scope, occurrence index, replace-all, regular expression,
 fuzzy matching or batch input.
 
-The recommended source is an unchanged slice from a whole-file `vault_read`
-response's `content`, paired with that response's `version`. Targeted heading
+The recommended source is an unchanged slice from `vault_read`, using whole-file
+`content` or a line range's `result` with that response's `version`. Targeted heading
 reads normalize levels and are not guaranteed to return an exact source slice.
 Replacement does not run the Markdown parser, but whole-file `vault_read`
 still parses frontmatter and may reject malformed or unsupported YAML. This
@@ -114,14 +115,33 @@ literal string, and finite JSON values. Each invocation owns a worker with a
 10-second startup bound, 2-second per-note evaluation bound, 128 MiB old-space
 and 16 MiB young-space limits. At most four query workers are active. Every
 worker is released on success or failure. Results have a fixed 4 MiB bound for
-each evaluated value and aggregate accounting, including conservative per-result
-overhead. Overflow returns `search_query.budget_exceeded` with
+each evaluated value and aggregate accounting, including serialized excerpts
+and conservative per-result overhead. The outer MCP envelope and additional
+escaping of a Text block are separate. Overflow returns `search_query.budget_exceeded` with
 `budget: "maxOutputBytes"`; this is not a configurable input parameter. Crossing
 a bound fails the invocation without partial output.
 
 JsonLogic recognizes a single-key object as an operator expression. Multi-key
 objects remain literal data; `{"a":1,"b":2}` returns that truthy object for every
 scanned note. Use `and` or `or` to combine conditions.
+
+Only a top-level `in` with a nonblank, single-line string literal and direct
+`content` variable adds matching lines. The worker checks for exact occurrences
+after the BOM and frontmatter in the same source. It keeps the first three
+distinct matching lines and marks additional lines with `moreLines: true`.
+Line numbers start at one and count CRLF, LF and CR. Each `text` omits the
+line ending and is clipped around the first hit to at most 120 UTF-16 units
+without splitting surrogate pairs. Clipped entries set `truncated: true`.
+The original result still includes notes matching only in frontmatter.
+
+Embedding hosts can pass `wholeVaultPreviewExclusions` to `searchVaultQuery`
+as an array of canonical Vault-relative file or directory paths. This
+host-only setting defaults to an empty list. Paths match themselves and
+descendants at segment boundaries after NFC normalization and lowercasing.
+When `scope` is omitted or is a recursive root scan, the worker skips excerpt
+generation and its output charge for these paths. All files still count
+toward scan and result limits. This only controls automatic previews.
+Explicit expression results, including requests for content, are unchanged.
 
 Scan defaults / maxima remain 20,000 / 200,000 entries, 5,000 / 50,000 Markdown
 files, 4 / 64 MiB per file and 64 MiB / 1 GiB total source bytes. Query results

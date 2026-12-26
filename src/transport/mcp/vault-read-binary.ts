@@ -3,6 +3,7 @@ import * as z from "zod/v4";
 import {
   VaultBinaryError, type ReadVaultBinaryOptions, type VaultBinaryReference, type VaultBinaryResult,
 } from "../../core/binary/read-vault-binary.js";
+import type { ContentVersion } from "../../core/version/content-version.js";
 import { toKnownVaultReadToolErrorPayload } from "./vault-read-errors.js";
 
 export const VAULT_READ_BINARY_TOOL_NAME = "vault_read_binary";
@@ -30,28 +31,46 @@ const versionGuard = z.string().length(16).regex(/^[0-9a-f]{16}$/u);
 const base = { path: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative() };
 const linkOutput = { ...base, delivery: z.literal("link"), uri: z.string(), expiresAt: z.string(),
   reason: z.enum(["requested", "download", "too_large", "image_preview_unavailable"]) };
+const imageOutput = z.object({ ...base, version, versionGuard, delivery: z.literal("image"), outputMimeType: z.literal("image/webp"),
+  outputSizeBytes: z.number().int().nonnegative(), width: z.number().int().positive(), height: z.number().int().positive(),
+  preview: z.literal(true), firstFrameOnly: z.boolean() }).strict();
+const bytesOutput = z.object({ ...base, version, versionGuard, delivery: z.literal("bytes"), uri: z.string() }).strict();
 const output = z.union([
-  z.object({ ...base, version, versionGuard, delivery: z.literal("image"), outputMimeType: z.literal("image/webp"),
-    outputSizeBytes: z.number().int().nonnegative(), width: z.number().int().positive(), height: z.number().int().positive(),
-    preview: z.literal(true), firstFrameOnly: z.boolean() }).strict(),
-  z.object({ ...base, version, versionGuard, delivery: z.literal("bytes"), uri: z.string() }).strict(),
+  imageOutput, bytesOutput,
   z.object({ ...linkOutput, version, versionGuard }).strict(),
   z.object(linkOutput).strict(),
 ]);
+const managedOutput = z.union([imageOutput.omit({ version: true, versionGuard: true }),
+  bytesOutput.omit({ version: true, versionGuard: true }), ...output.options]);
+const input = z.object({ path: z.string(), as: z.enum(["auto", "bytes", "link"]).optional()
+  .describe("auto (default) returns a raster preview or download link. bytes returns the complete original up to 4 MiB. link requests a host-provided HTTPS download.") }).strict();
+const advancedInput = input.extend({ includeVersion: z.boolean().optional() })
+  .meta({ properties: z.toJSONSchema(input, { io: "input" }).properties });
 
 export function registerVaultBinaryTool(
   server: McpServer, readBinary: VaultBinaryReadUseCase, createLink?: VaultBinaryLinkProvider, textOnly = false,
+  managed?: { rememberBinary(path: string, version: ContentVersion): void },
 ): void {
   server.registerTool(VAULT_READ_BINARY_TOOL_NAME, {
-    description: "Read images and non-PDF attachments. auto: raster preview or signed HTTPS download link. bytes: original data up to 4 MiB. PDF is unsupported in every mode; use the client's native file upload/attachments.",
-    inputSchema: z.object({ path: z.string(), as: z.enum(["auto", "bytes", "link"]).optional() }).strict(),
-    ...(textOnly ? {} : { outputSchema: output }),
+    description: "Read images and attachments. PDF is unsupported in every mode. Use the client's native upload for PDFs." +
+      (managed ? " Only explicit bytes delivery records a complete read for moves or deletion." : ""),
+    inputSchema: managed ? advancedInput : input,
+    ...(textOnly ? {} : { outputSchema: managed ? managedOutput : output }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async ({ path, as }): Promise<CallToolResult> => {
+  }, async (args): Promise<CallToolResult> => {
     try {
-      const result = await binaryToolResult(await readBinary(path, as === undefined ? {} : { as }), createLink);
-      if (textOnly) return { content: [{ type: "text", text: JSON.stringify(output.parse(result.structuredContent)) }, ...result.content] };
-      return result;
+      const { path, as, includeVersion } = args as z.infer<typeof advancedInput>;
+      const file = await readBinary(path, as === undefined ? {} : { as });
+      const result = await binaryToolResult(file, createLink);
+      const metadata = textOnly || managed ? output.parse(result.structuredContent) : result.structuredContent;
+      const presented = managed && !includeVersion ? withoutVersions(metadata as z.infer<typeof output>) : metadata;
+      const response: CallToolResult = textOnly
+        ? { content: [{ type: "text", text: JSON.stringify(presented) }, ...result.content] }
+        : { ...result, structuredContent: presented as CallToolResult["structuredContent"] };
+      if (managed && as === "bytes" && file.kind === "bytes" && file.path === path && file.data.byteLength === file.sizeBytes) {
+        managed.rememberBinary(file.path, file.version);
+      }
+      return response;
     }
     catch (error) { return mapVaultBinaryError(error); }
   });
@@ -78,6 +97,11 @@ export function registerVaultBinaryTool(
         throw new Error(mapped.error.code + ": " + mapped.error.message);
       }
     });
+}
+
+function withoutVersions(metadata: z.infer<typeof output>) {
+  const { version, versionGuard, ...visible } = metadata as z.infer<typeof output> & { version?: string; versionGuard?: string };
+  return visible;
 }
 
 async function binaryToolResult(result: VaultBinaryResult, createLink?: VaultBinaryLinkProvider): Promise<CallToolResult> {
