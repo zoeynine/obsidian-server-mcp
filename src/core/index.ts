@@ -97,6 +97,8 @@ export { VaultMutationStore, VaultMutationError, type VaultMutationOptions,
   type VaultMutationResult, type VaultTextReplacementResult, type VaultHeadingInsertionResult,
   type VaultMutationErrorCode } from "./mutation/vault-mutations.js";
 export { nativeMutationIO, type MutationIO } from "./mutation/mutation-io.js";
+export type { DirectoryMovePreview, DirectoryMoveResult } from "./mutation/directory-moves.js";
+export type { DirectoryMoveImpact } from "./reference/directory-move-impact.js";
 export { type VaultMoveOptions, type VaultMoveResult, type VaultDeleteOptions, type VaultDeleteResult } from "./mutation/file-operations.js";
 
 export {

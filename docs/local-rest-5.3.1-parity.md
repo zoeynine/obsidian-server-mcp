@@ -38,7 +38,7 @@ has its own [bounded reference contract](reference-query.md). Stock stdio expose
 | `vault_insert_heading` | No pinned counterpart; independent server extension | Exact parent/placement plus title and relative-heading body; server re-levels a subtree, checks that existing structure is unchanged, and uses the shared versioned atomic commit. See the tool manual for rejected boundary cases. |
 | `search_query` | JsonLogic evaluated against each Markdown NoteJson; retains the truthy result | Core entries keep `filename`, `result`, `version` and `versionGuard`. Optional `matches` and `moreLines` extend direct literal searches. MCP defaults to `{results:[...]}`. Explicit `invalidDocuments: "report"` adds the bounded completeness report described below. |
 | `tag_list` | `{tags:[{name,count}]}`; names omit `#`, nested parents included | Same shape; shares parsed properties with NoteJson. Existing conservative inline lexer, deterministic case folding and per-file counts remain filesystem approximations of the Desktop cache. |
-| `vault_move` | `path`, `destination`, optional `allowOverwrite` (false); `{message:"OK",oldPath,newPath}`; Desktop link/history updates | Same names, normalization, filename-preserving directory suffix, parent creation, overwrite flag and result. Optional source `ifMatch` or `ifMatchGuard`. Filesystem move only; no link/history updates and no refusal based on backlinks. Same-filesystem only; details below. |
+| `vault_move` | `path`, `destination`, optional `allowOverwrite` (false); `{message:"OK",oldPath,newPath}`; Desktop link/history updates | Default file calls retain names, normalization, parent creation, overwrite flag and receipt, with optional source guards. Directory moves add preview and confirmation. Explicit `updateLinks` adds confirmed Wikilink path repair. Desktop history is unavailable. Same-filesystem only. Details follow below. |
 | `vault_delete` | `path`, optional `permanent` (false); `{message:"OK"}`; Desktop trash preference | Same names/default and permanent option. Default uses Vault-local `.trash`, without Desktop preference lookup. Adds path/permanent and recoverable trashPath receipt. Optional `ifMatch` or `ifMatchGuard`. Regular files only; directory gap described below. |
 
 Binary reads and reference queries extend the surface without changing these
@@ -289,8 +289,8 @@ Vault root and wires all six mutations through this store.
 
 ## Move and delete filesystem deltas
 
-Move captures the normalized source/destination and acquires both process-local
-locks in canonical order. It creates checked destination parents, revalidates
+File move captures the normalized source/destination and reserves both paths
+together in this process. It creates checked destination parents, revalidates
 both paths and snapshots, then renames when `allowOverwrite: true`. It never
 unlinks an existing destination first. With the default false flag, Node's lack
 of rename-NOREPLACE requires hard-link publication followed by source unlink.
@@ -298,9 +298,10 @@ The destination cannot be clobbered by that publication; both names briefly
 exist. Source unlink failure rolls back only the newly created destination link,
 after verifying source and destination identities. Unsafe/failed cleanup returns
 `source_cleanup_failed` with both relative paths; callers must inspect them
-before retrying. No copy fallback, automatic retry, link rewriting or history
-integration is attempted. An identical path is the upstream no-op (even if
-missing); a supplied `ifMatch` or `ifMatchGuard` still requires an existing matching file.
+before retrying. Default file moves keep links unchanged. There is no copy
+fallback, automatic retry or Desktop history integration. An identical path
+is the upstream no-op even if missing. A supplied `ifMatch` or `ifMatchGuard`
+still requires an existing matching file.
 
 Recoverable delete reserves a unique `.trash/<timestamp-UUID>/` directory, then
 revalidates and renames the file into it. This is Vault-local trash, independent
@@ -310,14 +311,36 @@ reservation where safe; an empty protected reservation may remain if cleanup
 is denied. `permanent: true` uses checked unlink. Trash failure or cross-device
 rename never falls back to permanent deletion or copying.
 
-Move and delete accept attachments without text decoding. Optional `ifMatch`
-or `ifMatchGuard` hashes exact bytes with a 64 MiB cap; omission retains upstream current-path
-behavior without a content read or size cap. Every operation rejects symlinks,
-protected paths and additional hard links. Both are file operations here.
+File move and delete accept attachments without text decoding. Without
+`updateLinks`, optional `ifMatch` or `ifMatchGuard` hashes exact bytes with a
+64 MiB cap. Omission retains upstream current-path behavior without a content
+read or size cap. Every operation rejects symlinks,
+protected paths and additional hard links.
 Upstream move requires a TFile; upstream recoverable delete's implementation can
 also accept a TFolder despite its file-oriented public description. This server
-rejects directories because a whole-tree move/delete could bypass protected
-descendant checks. Recursive folder deletion is not implemented.
+adds a separate [directory preview and confirmation](directory-moves.md)
+within `vault_move`. It never merges trees or deletes directories recursively.
+
+Optional `updateLinks: true` extends file and directory moves with a complete
+visible scan, preview and same-connection confirmation. Files return `PREVIEW`
+on the first request and accept the same parameters plus `confirmationToken`
+on the second. Directory requests also retain `directory: "preview"` and
+`"confirm"`, with `updateLinks: true` on both. `allowOverwrite: true` and
+incomplete scans are refused. Confirmation rebuilds and hashes the plan.
+Managed file moves still require a complete source read.
+
+Only reliable Wikilink and embed paths are repaired. Aliases, heading and block
+fragments, and other text stay unchanged. Unique short names that still reach
+the intended file, Markdown links, unsupported syntax and originally protected
+paths stay unchanged. Each note is version-checked and its original bytes
+are backed up. Visible `linkUpdates.notes` and `links` are planned counts in
+preview and successful counts on confirmation. `skipped` counts parsed links
+needing repair that cannot be changed safely or under the host's policy.
+Confirmed `linkUpdates.failedNotes` counts note writes that failed after movement.
+Movement and repairs are
+not a multi-file transaction, so an already completed move must not be retried.
+See the [move contract](directory-moves.md) for coverage and optional host
+maintenance of extra isolated directories.
 
 ### Short version guard extension
 

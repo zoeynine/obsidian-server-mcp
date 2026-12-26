@@ -24,6 +24,7 @@ import { mapVaultDocumentMapToolError } from "./vault-document-map-errors.js";
 import { mapVaultListToolError } from "./vault-list-errors.js";
 import { mapVaultReadToolError } from "./vault-read-errors.js";
 import { mapVaultMutationToolError } from "./vault-mutation-errors.js";
+import { moveInput, moveOutput } from "./vault-move.js";
 import { everydayInput, managedMutationError, withoutVersions } from "./managed-versions.js";
 import type { VaultMutationResult, VaultMutationStore } from "../../core/mutation/vault-mutations.js";
 import { parseContentVersion } from "../../core/version/content-version.js";
@@ -128,9 +129,16 @@ export type RegisterVaultTool = <I extends z.ZodRawShape>(
 ) => void;
 
 export interface VaultHostExtensions {
+  /** A short trusted reminder shown before writes and at the top of help. */
+  readonly scopeNotice?: string;
   readonly registerTools?: (register: RegisterVaultTool, presentText?: (result: { content: string }) => CallToolResult) => void;
   readonly guideTitles?: Readonly<Record<string, string>>;
   readonly help?: (topic: string, defaultText: () => string) => string;
+  /** Trusted path policy or write lease. Reject or invoke apply once. No source text is supplied. */
+  readonly withMutation?: <T>(toolName: string, target: { readonly path: string; readonly destination?: string; readonly directory?: true },
+    apply: () => Promise<T>) => Promise<T>;
+  /** Required alongside withMutation to authorize indirect note edits under the same lease. */
+  readonly allowLinkUpdate?: (path: string) => boolean;
   /** Called only after publication. Failure cannot turn a saved file into a failed write. */
   readonly writeNotice?: (path: VaultMutationResult["path"]) => string | undefined;
 }
@@ -195,13 +203,23 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
     const versioned = managed && (write || name === VAULT_READ_TOOL_NAME || name === VAULT_READ_TEXT_TOOL_NAME || name === VAULT_GET_DOCUMENT_MAP_TOOL_NAME ||
       name === VAULT_GET_DOCUMENT_MAP_TEXT_TOOL_NAME || name === SEARCH_QUERY_TOOL_NAME || name === SEARCH_QUERY_TEXT_TOOL_NAME);
     const schema = versioned ? everydayInput(input) : input;
+    if (extensions?.scopeNotice && (mutation || name === OBSIDIAN_HELP_TOOL_NAME)) {
+      description = extensions.scopeNotice + " " + description;
+    }
     server.registerTool(name, { description, inputSchema: schema, ...(textOnly ? {} : { outputSchema: output }),
       annotations: { readOnlyHint: mutation === undefined, destructiveHint: mutation?.destructive ?? false,
         idempotentHint: mutation?.idempotent ?? true, openWorldHint: false } },
       async (args: unknown): Promise<CallToolResult> => {
         try {
           const { includeVersion, ...request } = args as Record<string, unknown>;
-          const raw = await run(request as z.infer<z.ZodObject<I>>);
+          const apply = () => run(request as z.infer<z.ZodObject<I>>);
+          const raw = mutation && extensions?.withMutation && typeof request["path"] === "string"
+            ? await extensions.withMutation(name, {
+              path: request["path"],
+              ...(name === VAULT_MOVE_TOOL_NAME && request["directory"] !== undefined && { directory: true as const }),
+              ...(typeof request["destination"] === "string" && { destination: request["destination"] }),
+            }, apply)
+            : await apply();
           const result = versioned && includeVersion !== true ? withoutVersions(raw) : raw;
           if (writeNotice && name === VAULT_WRITE_TOOL_NAME) {
             // The file is already saved. Validate before the SDK checks the standard
@@ -239,7 +257,8 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
     z.object({ topic: z.string().optional().describe("Exact guide topic or tool name.") }).strict(), z.object({ text: z.string() }).strict(),
     async ({topic}) => {
       const manual = () => readObsidianHelp(topic, helpOptions).text;
-      return { text: topic && extensions?.help ? extensions.help(topic, manual) : manual() };
+      const text = topic && extensions?.help ? extensions.help(topic, manual) : manual();
+      return { text: extensions?.scopeNotice ? extensions.scopeNotice + "\n\n" + text : text };
     },
     error => mapObsidianHelpError(error, helpOptions));
   const listInput = z.object({ path: z.string().optional(),
@@ -429,11 +448,17 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
       }).strict().refine(checkGuard, { message: "Requires ifMatch or ifMatchGuard" }), mutationOutput,
       ({ path, ...instruction }) => mutations.patch(path, defined(instruction)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: false });
-    register(VAULT_MOVE_TOOL_NAME, managed ? "Read the source in full before moving. To replace a destination, read it in full too and set allowOverwrite. A trailing / keeps the filename. Does not update links."
-      : "Move a file; no link/history updates. Creates parents; trailing / retains filename. Overwrite requires allowOverwrite. ifMatch or ifMatchGuard (copy versionGuard) checks source only. No retry or cross-filesystem fallback.",
-      z.object({ path: z.string(), destination: z.string(), allowOverwrite: z.boolean().optional(), ...mutationPreconditions }).strict(),
-      z.object({ message: z.literal("OK"), oldPath: z.string(), newPath: z.string() }).strict(),
-      ({ path, destination, ...options }) => mutations.move(path, destination, defined(options)),
+    const moves = mutations.directoryMovesForConnection();
+    register(VAULT_MOVE_TOOL_NAME, (managed ? "Read a file in full before moving it. To replace a destination, read it in full too and set allowOverwrite."
+      : "File moves create parents. Overwrite requires allowOverwrite. ifMatch or ifMatchGuard checks source only.") +
+      " For a directory use directory=preview, review link impact, then directory=confirm with confirmationToken on this connection. Parent must exist. No directory merge or overwrite. A trailing / keeps the name. Optional updateLinks=true on both calls previews then repairs Wikilinks for files or directories. For files add the token on the second call. No overwrite with link updates.",
+      moveInput(mutationPreconditions), moveOutput,
+      ({ path, destination, directory, confirmationToken, updateLinks, ...options }) => updateLinks
+        ? moves.linkedMove(path, destination, !!directory, confirmationToken, defined(options),
+            extensions?.allowLinkUpdate ?? (extensions?.withMutation ? undefined : () => true))
+        : directory === "preview" ? moves.preview(path, destination)
+          : directory === "confirm" ? moves.confirm(path, destination, confirmationToken!)
+            : mutations.move(path, destination, defined(options)),
       (error, args) => mapVaultMutationToolError(error, args.path), { destructive: true, idempotent: false });
     register(VAULT_DELETE_TOOL_NAME, managed ? "Read the file in full before deleting. Defaults to Vault .trash. permanent=true bypasses trash. A separate backup is retained for 30 days in either case."
       : "Delete a file to recoverable Vault .trash; permanent=true is irreversible. ifMatch or ifMatchGuard (copy versionGuard) checks source. No automatic retry or permanent fallback.",

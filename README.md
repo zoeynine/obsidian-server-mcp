@@ -153,7 +153,7 @@ filesystem paths or stacks.
 | `vault_patch` | Patch a heading, block or property. Read first for destructive or positional edits |
 | `vault_insert_heading` | Insert a heading subtree under an exact parent at a structured position; calculates depth and rejects changes to existing structure |
 | `vault_replace_text` | Atomic literal replacement of one unique exact string in an existing text file |
-| `vault_move` | Read the source first. To replace a destination, read it too and set `allowOverwrite` |
+| `vault_move` | Read a file before moving it. Directories require preview and confirmation. Optional `updateLinks` repairs supported Wikilink paths after confirmation. |
 | `vault_delete` | Read first. `permanent: true` skips trash. Both modes retain a managed backup |
 
 The stdio entry exposes fourteen Vault tools plus the static `obsidian_help` manual.
@@ -214,6 +214,13 @@ The same dependencies work with the standard and Text profiles. Omitting
 original incoming query contract. These capabilities use the existing tools,
 so a full composition still has 15 tools. The [reading](#finding-and-reading-notes)
 and [reference](#finding-references-to-a-target) guides show the calls.
+
+Hosts using `withMutation` must explicitly provide `allowLinkUpdate(path)`
+for optional move repairs. Without it, `updateLinks: true` is refused.
+Additional isolated directories can use
+`sandbox.withLinkMaintenanceOnly(paths, onIncomplete)`. Pass its returned
+sandbox to every tool and the mutation store. The [move contract](docs/directory-moves.md#host-configuration)
+describes the preserved protection, separate maintenance and response scope.
 
 ### Optional text-only reading
 
@@ -620,17 +627,37 @@ checks overwritten destinations and backs up deleted or replaced bytes.
 <!-- obsidian-help:files -->
 ## Moving and deleting files
 
-Use `vault_move` to relocate a file and `vault_delete` to delete one.
-Neither operation updates incoming links or Obsidian Desktop history.
-If link impact matters, inspect it with `reference_query` within declared
-scopes before the move; outside-scope incoming links remain unknown.
+Use `vault_move` to relocate a file or directory and `vault_delete` to delete a file.
+Links stay unchanged by default. Explicit `updateLinks: true` enables reviewed
+Wikilink path repair for a move. Desktop history remains unchanged.
 
-Move overwrites require `allowOverwrite`. Delete defaults to recoverable
+File overwrites require `allowOverwrite`. Delete defaults to recoverable
 Vault-local trash; `permanent: true` is irreversible. Both accept an optional
 `ifMatch` or `ifMatchGuard` for the source, never both (see guide `write`).
 Omitting both acts on the current path;
-on move it never protects the destination's version. Directories and files
-with additional hard links are refused.
+on a file move it never protects the destination's version. Files with
+additional hard links are refused.
+
+For directories use `directory: "preview"`, review the tree summary and link
+impact, then repeat the paths with `directory: "confirm"` and the returned
+`confirmationToken` on the same connection. Directory destinations must be
+absent under an existing parent. The server never merges or overwrites trees.
+
+With `updateLinks: true`, a file's first request also returns `PREVIEW`.
+Repeat its parameters with `confirmationToken` to confirm. For a directory,
+include `updateLinks: true` in both preview and confirmation. This mode
+refuses `allowOverwrite: true` and incomplete scans. Confirmation rebuilds
+the plan and checks its hash before moving.
+
+Only reliably resolved `[[...]]` and `![[...]]` paths are repaired. Aliases,
+heading and block fragments, and other text are preserved. Markdown links
+and unsupported syntax remain unchanged. Unique short names that still reach
+the intended file need no edit. `linkImpact` predicts visible effects without
+repair, while `linkUpdates` reports visible planned or successful updates and
+skipped links. Confirmed results also report `linkUpdates.failedNotes`.
+Each repaired note has a version check and original-byte backup. A failure after movement
+can leave repairs incomplete, so do not retry the move. See the
+[move contract](docs/directory-moves.md) for limits, counts and host isolation.
 
 Neither tool automatically retries. Trash failure does not fall back to
 permanent deletion, and move has no cross-filesystem copy fallback. Recovery
@@ -653,6 +680,9 @@ them in separate processes, one file at a time. See [contributing](CONTRIBUTING.
 for the development workflow.
 
 Pinned parser/JSON/YAML/MIME dependencies are documented in the parity table.
+`koffi` binds Linux `renameat2(RENAME_NOREPLACE)` for atomic directory
+moves. Node's normal rename can replace an existing empty directory.
+Unsupported hosts fail closed. See [directory moves](docs/directory-moves.md).
 `sharp` is the only additional dependency for bounded raster previews; it does
 not render PDFs. See [binary deployment integration](docs/binary-read-integration.md)
 for the provider required by generic downloads and deployment acceptance steps.

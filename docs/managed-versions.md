@@ -21,13 +21,18 @@ read, even when the range contains every line.
 | Insert a heading, prepend or append to a heading or block | Revalidates the target in the current document. Only pure insertions without a positional index qualify. |
 | Replace a file, replace or remove a section, edit properties, move a heading, patch with `within` | Requires the last complete read and checks that file's exact bytes. |
 | Move or delete a file | Requires the source read. Overwriting a destination additionally requires its own read and `allowOverwrite: true`. |
+| [Move a directory](directory-moves.md) | Requires the same connection's tree preview and confirmation token. The destination must be absent. |
+| Move with `updateLinks: true` | Files still require the source read. Both file and directory moves require a complete scan, preview and confirmation. Each repaired note is version-checked and backed up. |
 
 A complete read is a successful untargeted `vault_read` or `vault_read_text`
 (including a whole-note Wikilink resolved to its final path),
 or explicit `vault_read_binary` with `as: "bytes"` delivering all original bytes.
 Search, maps, reference queries, partial reads, previews, download links and mutation receipts cannot
 advance the recorded read. Each successful write clears the affected path
-on that connection. Moving clears both paths.
+on that connection. Moving a file clears both paths. A confirmed directory
+move invalidates recorded reads under both paths across this process.
+Review the new file or confirm the former path is missing with a whole-file
+read before making another edit there. A preview never records file reads.
 
 Missing reads return `vault_mutation.if_match_required`. On a conflict, read
 again, compare the current contents with the intended edit, then decide how
@@ -35,6 +40,25 @@ to proceed. There is no automatic retry or threshold for how much text may
 be removed. If a previously read note disappears, an old draft cannot
 recreate it silently. A fresh whole-file read confirming absence clears the
 stale observation. Creation still refuses a file that appears in the meantime.
+
+For optional link repair, add `updateLinks: true`. A file's first request
+returns `PREVIEW`. Repeat its parameters with `confirmationToken` to confirm.
+A directory uses `directory: "preview"` and `"confirm"` with `updateLinks: true`
+on both calls. `allowOverwrite: true` is refused in this mode. Confirmation
+rebuilds the link plan and checks its hash before movement. Previews do not
+replace the managed source-read requirement for a file.
+
+Repairs change reliable Wikilink paths and embeds while preserving aliases,
+heading and block fragments, and other bytes. Unique short names that still
+reach the intended file stay unchanged. Markdown links, unsupported syntax
+and originally protected paths stay unchanged. `linkUpdates` covers visible sources
+only. Its `notes` and `links` count planned updates in previews and completed
+updates in confirmation. `skipped` counts parsed Wikilinks that need repair
+but cannot be changed safely or under the host's policy. Confirmed
+`linkUpdates.failedNotes` counts note writes that failed after movement.
+This is not a multi-file transaction.
+Do not retry an already completed move to repair the remaining links. See the
+[move contract](directory-moves.md) for host gates and isolated maintenance.
 
 ## Advanced clients
 
@@ -49,8 +73,9 @@ remainder of the operation. Attachment resource URIs remain version-pinned.
 These inputs are intentionally omitted from discovery. A client that locally
 rejects unadvertised parameters can use the original explicit-guard interface
 with `OBSIDIAN_VERSION_MODE=legacy` for stdio or `versionMode: "legacy"`
-for an embedded server. Legacy mode retains the old inputs, results and file
-operation rules and does not create or maintain managed backups.
+for an embedded server. Ordinary legacy operations retain the old inputs,
+results and file-operation rules without creating or maintaining managed
+backups. Explicit link repair still saves each note's original bytes.
 It selects a compatibility mode in the current program. It does not select
 an earlier release or change the standard/Text presentation profile.
 
@@ -71,7 +96,8 @@ host's trusted grant, discard it on revocation and never let a tool argument
 select another connection. A shared service process can run maintenance once
 per Vault with `const stop = base.forConnection().startBackupMaintenance()`.
 Call `stop()` on shutdown. Supplying an already managed store leaves this
-lifecycle to the host. Recreating a store per request loses read history.
+lifecycle to the host. Recreating a store per request loses read history and
+move confirmation tokens.
 
 Publication uses process-local path locks and rechecks the exact bytes
 after staging. External editors and sync processes can still write between
@@ -85,6 +111,7 @@ An overwriting move saves the destination. With `permanent: true` the
 live file skips trash and the backup still applies. New files and pure
 additions need no copy. A failed backup stops the mutation. An unsuccessful
 publication after a successful backup can leave a valid extra copy.
+Link repair also saves each changed note's original bytes before writing it.
 
 Records live under the protected Vault directory `.obsidian-mcp-backups/`.
 On Linux newly created backup directories request mode `0700` and files

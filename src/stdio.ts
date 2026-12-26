@@ -14,7 +14,7 @@ import {
 import { readVaultNote } from "./core/document/read-vault-note.js";
 import { VaultMutationStore } from "./core/mutation/vault-mutations.js";
 import { serveVaultMcpStdio } from "./transport/mcp/stdio.js";
-import type { VaultHostExtensions } from "./transport/mcp/server.js";
+import type { VaultHostExtensions, VaultMcpServerDependencies } from "./transport/mcp/server.js";
 
 interface LocalVault {
   readonly sandbox: VaultPathSandbox;
@@ -25,6 +25,24 @@ interface LocalVault {
 export async function openLocalVault(root: string): Promise<LocalVault> {
   const sandbox = await VaultPathSandbox.create(root);
   return { sandbox, mutations: await VaultMutationStore.create(sandbox) };
+}
+
+/** Reuse the same readers and query behavior across local transports. */
+export function vaultDependencies(sandbox: VaultPathSandbox, mutations: VaultMutationStore): VaultMcpServerDependencies {
+  const readDocument = (inputPath: string, options?: ReadVaultDocumentOptions) =>
+    readVaultDocument(sandbox, inputPath, options);
+  return {
+    getDocumentMap: (inputPath, options) => getVaultDocumentMap(readDocument, inputPath, options),
+    listEntries: (inputPath, options) => listVaultFiles(sandbox, inputPath, options),
+    readDocument: (inputPath, options) => readVaultNote(readDocument, inputPath, options),
+    readLink: (link, options) => readLinkedVaultNote(sandbox, readDocument, link, options),
+    searchQuery: (query, options) => searchVaultQuery(sandbox, readDocument, query, options),
+    tagList: (options) => listVaultTags(sandbox, readDocument, options),
+    referenceQuery: (input) => queryReferences(sandbox, readDocument, input),
+    outgoingQuery: (input) => queryOutgoingReferences(sandbox, readDocument, input),
+    mutations,
+    readBinary: (inputPath, options) => readVaultBinary(sandbox, inputPath, options),
+  };
 }
 
 /** Both the command and embedding hosts use the same Vault tools and shutdown path. */
@@ -41,26 +59,8 @@ export async function runVaultStdio(open: (root: string) => Promise<LocalVault> 
         throw new Error("OBSIDIAN_VERSION_MODE must be managed or legacy");
       }
       const { sandbox, mutations, extensions } = await open(vaultRoot);
-      const readDocument = (
-        inputPath: string,
-        options?: ReadVaultDocumentOptions,
-      ) => readVaultDocument(sandbox, inputPath, options);
       const handle = serveVaultMcpStdio(
-        {
-          getDocumentMap: (inputPath, options) =>
-            getVaultDocumentMap(readDocument, inputPath, options),
-          listEntries: (inputPath, options) =>
-            listVaultFiles(sandbox, inputPath, options),
-          readDocument: (inputPath, options) => readVaultNote(readDocument, inputPath, options),
-          readLink: (link, options) => readLinkedVaultNote(sandbox, readDocument, link, options),
-          searchQuery: (query, options) =>
-            searchVaultQuery(sandbox, readDocument, query, options),
-          tagList: (options) => listVaultTags(sandbox, readDocument, options),
-          referenceQuery: (input) => queryReferences(sandbox, readDocument, input),
-          outgoingQuery: (input) => queryOutgoingReferences(sandbox, readDocument, input),
-          mutations,
-          readBinary: (inputPath, options) => readVaultBinary(sandbox, inputPath, options),
-        },
+        vaultDependencies(sandbox, mutations),
         {
           onerror: (error) => {
             console.error(`MCP transport error: ${error.message}`);

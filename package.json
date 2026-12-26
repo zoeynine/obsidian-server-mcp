@@ -45,6 +45,7 @@
     "@modelcontextprotocol/server": "^2.0.0",
     "glob-to-regexp": "0.4.1",
     "json-logic-js": "2.0.5",
+    "koffi": "3.5.1",
     "markdown-patch": "2.0.0",
     "mdast-util-from-markdown": "2.0.2",
     "mime-types": "2.1.35",

@@ -416,6 +416,7 @@ async function createHelpClient(t: TestContext, options: VaultMcpServerOptions =
     ...(composition.binary ? { readBinary: unexpected } : {}),
     ...(composition.references ? { referenceQuery: unexpected } : {}),
     ...(composition.mutations ? { mutations: {
+      directoryMovesForConnection() { return { preview: unexpected, confirm: unexpected }; },
       write: unexpected, append: unexpected, patch: unexpected, replaceText: unexpected, insertHeading: unexpected,
       move: unexpected, delete: unexpected,
     } as unknown as VaultMutationStore } : {}),

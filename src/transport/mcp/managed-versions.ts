@@ -25,6 +25,8 @@ export function withoutVersions(raw: unknown): unknown {
 }
 
 export function managedMutationError(error: unknown, input: Record<string, unknown>, textProfile: boolean): CallToolResult | undefined {
+  if (input["directory"] !== undefined || (input["updateLinks"] && error instanceof VaultMutationError &&
+      error.code === "target_changed")) return undefined;
   if (input["ifMatch"] !== undefined || input["ifMatchGuard"] !== undefined) return undefined;
   const code = error instanceof VersionConflictError ? "version_conflict" :
     error instanceof VaultMutationError ? error.code : undefined;

@@ -24,9 +24,19 @@ export interface VaultFileOperationPolicy {
   readonly destinationVersion?: ContentVersion;
 }
 
-/** Filesystem move with Local REST destination/overwrite semantics. The headless
- * backend cannot perform Desktop link/history updates. No copy fallback/retry.
- */
+/** A reviewed move pins bytes even for a caller without an explicit guard.
+ * Never create a parent or allow replacement during review. */
+export async function inspectFileMove(sandbox: VaultPathSandbox, source: VaultRelativePath,
+  target: VaultRelativePath, condition?: VersionPrecondition): Promise<ContentVersion> {
+  const current = await snapshot(sandbox, source, condition, 1n, false, true);
+  if (await optionalSnapshot(sandbox, target)) {
+    throw new VaultMutationError("destination_exists", "Destination already exists", { path: source, destination: target });
+  }
+  return current.version!;
+}
+
+/** Single-file publication with Local REST destination/overwrite semantics.
+ * No copy fallback or automatic retry. */
 export async function moveVaultFile(sandbox: VaultPathSandbox, inputPath: string, destination: string,
   options: VaultMoveOptions = {}, io: MutationIO = nativeMutationIO, policy?: VaultFileOperationPolicy): Promise<VaultMoveResult> {
   const source = sandbox.parse(inputPath);
@@ -201,7 +211,7 @@ async function optionalSnapshot(sandbox: VaultPathSandbox, relative: VaultRelati
 }
 
 async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, precondition: VersionPrecondition | undefined,
-  links = 1n, retainBytes = false) {
+  links = 1n, retainBytes = false, pinVersion = false) {
   const resolved = await sandbox.resolve(relative, { rejectNameAliases: true });
   let stats: BigIntStats;
   try { stats = await lstat(resolved.absolutePath, { bigint: true }); }
@@ -212,7 +222,7 @@ async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, 
   if (!stats.isFile() || stats.nlink !== links) throw new VaultMutationError("unsafe_target", "Operation requires a regular file without additional hard links; folders are not supported", { path: relative });
   let version: ContentVersion | undefined;
   let bytes: Buffer | undefined;
-  if (precondition) {
+  if (precondition || pinVersion) {
     if (stats.size > BigInt(MAX_VAULT_DOCUMENT_BYTES)) throw new VaultMutationError("too_large", "Version-checked file operations are limited to 64 MiB", { path: relative });
     const handle = await open(resolved.absolutePath, constants.O_RDONLY |
       (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
@@ -232,7 +242,7 @@ async function snapshot(sandbox: VaultPathSandbox, relative: VaultRelativePath, 
       }
       if (!sameSnapshot(stats, await handle.stat({ bigint: true }))) throw changed(relative);
       version = `sha256:${hash.digest("hex")}` as ContentVersion;
-      assertVersionPrecondition(version, precondition);
+      if (precondition) assertVersionPrecondition(version, precondition);
       if (retainBytes) bytes = Buffer.concat(chunks, total);
     } finally { await handle.close(); }
   }

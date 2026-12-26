@@ -1,6 +1,6 @@
 # Tool reference
 
-The version arguments and receipts below describe legacy mode. See
+The version arguments and default file receipts below describe legacy mode. See
 [managed versions](managed-versions.md) for the default workflow and recovery.
 
 These marked sections are the canonical detailed tool manuals bundled by
@@ -1026,10 +1026,56 @@ Related guides: `patch`, `write`, `read`, `paths`. Related tools:
 <!-- /obsidian-help -->
 
 <!-- obsidian-help:vault_move -->
-## vault_move — Move or rename one file
+## vault_move — Move or rename a file or directory
+
+For a directory, use a source path without a trailing slash and start with
+`directory: "preview"`. The response includes `message: "PREVIEW"`, normalized
+paths, counts, size, sample paths, link impact and a single-use token.
+
+```json
+{"path":"notes","destination":"archive/notes","directory":"preview"}
+```
+
+Review `linkImpact.counts`, samples and `coverage`. It predicts visible effects
+assuming no repairs. Only supported file links in visible Markdown are checked.
+With default link handling, an incomplete scan can miss links and nothing is
+rewritten. To proceed, repeat both paths on this connection with
+`directory: "confirm"` and the returned `confirmationToken` within ten minutes.
+Omit all file options. A trailing slash on the destination keeps the old name.
+The parent must exist. No directory replacement, merge, copy or deletion.
+Hidden, protected, linked and special entries block a move. The tree is
+limited to 4,096 descendants, 64 levels, 64 MiB per file and 256 MiB total.
+A changed tree or stale token requires a new preview. Default success includes
+`message: "OK"`, both paths, counts, byte size and `linksRewritten: false`.
+
+Explicit `updateLinks: true` plans Wikilink path repairs for a file or
+directory. For a file, the first request returns `PREVIEW`. Repeat its
+parameters with `confirmationToken` to confirm. Managed mode still requires
+the complete source read. For a directory, include `updateLinks: true` in
+both the preview and confirmation requests. `allowOverwrite: true` and
+incomplete scans are refused. Confirmation rebuilds the plan and checks its
+hash before movement.
+
+Only reliably resolved `[[...]]` and `![[...]]` paths are repaired. Aliases,
+heading and block fragments, and other text stay unchanged. Unique short
+names that still reach the intended file stay unchanged. Markdown links and
+unsupported syntax are left alone. `linkUpdates` describes visible sources
+only. Its `notes` and `links` count planned updates in previews and successful
+updates on confirmation. `skipped` counts parsed Wikilinks needing repair
+that cannot be changed safely or under the host's policy. Confirmed
+`linkUpdates.failedNotes` counts note writes that failed after movement.
+Each changed note is version-checked and its original bytes are backed up.
+This operation is not a multi-file transaction. **Do not retry an already
+completed move.** Inspect the current paths and remaining links. Existing
+protected paths stay protected. The [move contract](directory-moves.md)
+describes scan limits, host gates and optional isolated maintenance.
+
+For a default single-file move omit `directory`, `updateLinks` and
+`confirmationToken`.
 
 Move a regular file, including an attachment, without decoding or transferring
-its bytes. This does not update referring notes or Desktop link/history state.
+its bytes. Default moves keep referring notes unchanged. Desktop history is
+unchanged in both modes.
 Use `reference_query` to inspect supported references and `vault_patch` to
 move a heading inside one note.
 
@@ -1047,10 +1093,10 @@ or imposing that byte cap. Identical normalized source/destination is a no-op,
 even for a missing file, but a supplied token still requires a matching file.
 
 Both paths enforce protected-internal, traversal, symlink, exact name-spelling
-and additional-hard-link safeguards. Directories are refused. Without
+and additional-hard-link safeguards. Without
 overwrite, publication refuses a raced-in destination, then removes the source;
 both names can briefly exist. This requires one filesystem; there is no copy
-fallback or automatic retry. Success returns `message: "OK"`, `oldPath` and
+fallback or automatic retry. Default success returns `message: "OK"`, `oldPath` and
 `newPath`, without a new content version.
 
 On `vault_mutation.destination_exists`, inspect the destination and choose
@@ -1058,7 +1104,7 @@ another path or explicitly decide on overwrite. On `version_conflict`, inspect
 the current source before a new request. On `source_cleanup_failed`, inspect
 both paths named in the error before proceeding; the move did not finish its
 safe cleanup. `cross_device` requires a different external transfer workflow.
-No failure triggers automatic retry or link repair.
+No failure triggers an automatic retry.
 
 For an existing `note.md`, rename/move it using a current source version:
 

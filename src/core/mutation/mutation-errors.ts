@@ -1,6 +1,7 @@
 import type { ReplacementDifference } from "./replacement-difference.js";
 
 export type VaultMutationErrorCode = "invalid_configuration" | "if_match_required" | "version_conflict" |
+  "preview_required" | "directory_move_unavailable" | "link_update_unavailable" |
   "target_changed" | "unsafe_target" | "temporary_changed" | "cross_device" | "too_large" |
   "permission_denied" | "cleanup_failed" | "not_found" | "destination_exists" | "trash_unavailable" |
   "source_cleanup_failed" | "invalid_replacement" | "text_not_found" | "ambiguous_text" | "no_change" | "backup_failed";

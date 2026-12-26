@@ -14,6 +14,9 @@ function tool(topic: string, title: string, paragraphs: readonly string[], examp
     examples.map(example => "\n\n```json\n" + JSON.stringify(example) + "\n```").join("") };
 }
 const versions = "For optional version controls and backup recovery, request help topic `versions`.";
+const directoryMove = "For a directory, use `vault_move` with `directory: \"preview\"` first. Review the normalized paths, counts, sample paths and `linkImpact`. Then repeat the paths with `directory: \"confirm\"` and the returned `confirmationToken` on this connection within 10 minutes. No individual file reads are required. The destination parent must exist. No directory overwrite, merge or deletion. Links stay unchanged by default.";
+const linkMove = "Optional `updateLinks: true` plans Wikilink path repairs. A file's first request returns `PREVIEW`. Repeat its parameters with `confirmationToken` to confirm, while retaining the complete source-read requirement. A directory uses `directory: \"preview\"` and `\"confirm\"` with `updateLinks: true` on both calls. This mode refuses `allowOverwrite: true` and incomplete scans. Confirmation rebuilds the plan and checks its hash before moving.";
+const linkMoveResults = "Only reliable `[[...]]` and `![[...]]` paths are repaired. Aliases, heading and block fragments, and other text are preserved. Unique short names that still reach the intended file, Markdown links and unsupported syntax stay unchanged. `linkUpdates` covers visible sources only. Its `notes` and `links` are planned counts in previews and successful counts on confirmation. `skipped` counts parsed Wikilinks needing repair that cannot be changed safely or under the host's policy. Confirmed `linkUpdates.failedNotes` counts note writes that failed after movement. Each changed note is version-checked and backed up. This is not a multi-file transaction. Do not retry an already completed move.";
 const scanFrontmatter = "On `vault_semantic.invalid_frontmatter` or `vault_semantic.unsupported_yaml`, the scan stops without partial results. `error.details.filename` gives only the first failing note's filename with its extension. Names can repeat across folders. Report the filename to the user without reading or repairing the note.";
 const completeRead = "Read the complete file with `vault_read` on this connection before changing existing content. A targeted read, document map or search result does not establish that review.";
 const sourceLimit = "Usually omit `maxBytes`. It limits the entire source file, even for one line or section. The default is 4 MiB, the maximum is 64 MiB (67,108,864 bytes), and 0 admits only empty files. On `vault_read.too_large`, retry with `error.details.observedSizeBytes` as `maxBytes` if it fits the maximum. Larger sources are unsupported.";
@@ -58,7 +61,7 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
   ]),
   guide("write", "Writing, appending and replacing text", [
     "Use `vault_write` to create or replace a whole text file, `vault_append` for its end, `vault_replace_text` for one exact original fragment, `vault_patch` for a heading, block or property, and `vault_insert_heading` for a new subtree.",
-    "Append, unique literal replacement and pure insertions operate on current content. Consecutive small edits need no copied version fields. Include enough original context to identify the intended fragment or heading. Replacements of a whole file or section, positional edits, moves and deletions require a complete read on this connection.",
+    "Append, unique literal replacement and pure insertions operate on current content. Consecutive small edits need no copied version fields. Include enough original context to identify the intended fragment or heading. Replacements of a whole file or section, positional edits, file moves and deletions require a complete read on this connection.",
     "On a conflict, reread and review the current content before another attempt. A successful saved-note cleanup warning means the write completed, so repeating an append would duplicate it. Receipts report before/after byte sizes, and heading insertion returns its actual `headingPath` and `headingLevel`.",
     "Previous bytes are retained for 30 days when existing content is overwritten or deleted. Pure additions do not need a backup. " + versions,
   ]),
@@ -69,9 +72,12 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
     "Filesystem permissions remain authoritative. A remembered read does not lock files against external writers. Request the relevant tool topic for limits and recovery.",
   ]),
   guide("files", "Moving and deleting files", [
-    "Read the source in full on this connection before `vault_move` or `vault_delete`. For non-PDF attachments up to 4 MiB, use `vault_read_binary` with `as: \"bytes\"`. Previews and links do not record a complete read. An overwriting move also requires reading the existing destination in full and setting `allowOverwrite`.",
-    "Moves preserve the source bytes and do not update links or Desktop history. A replaced destination is backed up. Deletion uses Vault `.trash` by default, while `permanent: true` bypasses trash. Both deletion modes retain a separate 30-day backup.",
-    "Directories and files with additional hard links are refused. Move has no cross-filesystem copy fallback, and failed trash delivery does not fall back to permanent deletion. Inspect link impact with `reference_query` when needed. " + versions,
+    "For a single file, read the source in full on this connection before `vault_move` or `vault_delete`. For non-PDF attachments up to 4 MiB, use `vault_read_binary` with `as: \"bytes\"`. Previews and links do not record a complete read. An overwriting move also requires reading the existing destination in full and setting `allowOverwrite`.",
+    "Default moves preserve the source bytes and leave links unchanged. Desktop history stays unchanged. A replaced destination is backed up. Deletion uses Vault `.trash` by default, while `permanent: true` bypasses trash. Both deletion modes retain a separate 30-day backup.",
+    directoryMove,
+    linkMove,
+    linkMoveResults,
+    "Files with additional hard links are refused. Move has no cross-filesystem copy fallback, and failed trash delivery does not fall back to permanent deletion. Inspect link impact with `reference_query` when needed. " + versions,
   ]),
   guide("versions", "Automatic edit checks and 30-day backups", [
     "Ordinary calls omit version fields. A whole note returned by `vault_read` (by path or Wikilink) records the final path. Explicit `vault_read_binary` calls with `as` set to `bytes` also record complete reads. Targeted reads, maps, searches, references, previews and download links do not. A shared connection has one latest recorded read per path, so coordinate full replacements across its windows.",
@@ -155,10 +161,17 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
   ], [{ path: "notes/example.md", targetType: "heading", target: ["Guide", "Setup"], operation: "append", content: "A new update.\n" },
     { path: "notes/example.md", targetType: "frontmatter", target: "status", operation: "replace", value: "ready" },
     { path: "notes/example.md", targetType: "heading", target: ["Guide"], within: 0, operation: "replace", content: "Updated introduction.\n" }]),
-  tool("vault_move", "Move a file", [
-    "Read the source in full on this connection before moving it. Read an existing destination in full too and set `allowOverwrite: true` to replace it. Use `vault_read_binary` with explicit `as: \"bytes\"` for non-PDF attachments up to 4 MiB.",
-    "A destination ending in `/` keeps the source filename. Missing parents are created. The source bytes are preserved and any replaced destination is backed up for 30 days. Links and Desktop history are not updated. No cross-filesystem copy fallback or automatic retry is performed. " + versions,
-  ], [{ path: "notes/example.md", destination: "archive/" }]),
+  tool("vault_move", "Move or rename a file or directory", [
+    "For a default file move, omit `directory` and read the source in full on this connection before moving it. Read an existing destination in full too and set `allowOverwrite: true` to replace it. Use `vault_read_binary` with explicit `as: \"bytes\"` for non-PDF attachments up to 4 MiB. File moves create missing parents and back up any replaced destination for 30 days.",
+    directoryMove,
+    linkMove,
+    "Directory paths have no trailing slash on the source. Omit all file options. A preview is read-only. Its single-use token binds both paths, parent identities and the complete tree. A changed tree or stale token requires a fresh preview. Hidden entries, protected namespaces, symlinks, special files and extra hard links block the move. Maximum 4,096 descendants, 64 levels, 64 MiB per file and 256 MiB total.",
+    "Check `linkImpact.counts` for the visible forecast without repairs. Samples give source paths and line numbers before the move. This bounded scan of visible Markdown checks file paths only. Check `coverage.complete`, exclusions and incomplete reasons. Outside notes can change after preview. With default link handling, confirmation does not rescan or edit them.",
+    linkMoveResults,
+    "A destination ending in `/` keeps the source name. The original sandbox protection remains in force. A host may refuse link repair or skip notes under its write policy. Desktop history is unchanged. No cross-filesystem copy fallback or automatic retry is performed. " + versions,
+  ], [{ path: "notes/example.md", destination: "archive/" },
+    { path: "notes", destination: "archive/notes", directory: "preview" },
+    { path: "notes", destination: "archive/notes", directory: "confirm", confirmationToken: "<from preview>" }]),
   tool("vault_delete", "Delete a file", [
     "Read the file in full on this connection before deleting it. For non-PDF attachments up to 4 MiB use `vault_read_binary` with `as: \"bytes\"`. Default deletion moves the file into recoverable Vault `.trash`. `permanent: true` skips trash. Both modes save an independent 30-day backup before deletion.",
     "The normal receipt includes a protected `trashPath` for filesystem recovery. A trash failure does not trigger permanent deletion. Directories are unsupported. " + versions,

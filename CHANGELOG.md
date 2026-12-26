@@ -4,6 +4,20 @@
 
 ### Added
 
+- `vault_move` can rename or move an entire directory with a bounded
+  preview, a connection-specific confirmation and an atomic no-replace
+  rename. Optional `updateLinks: true` previews and confirms reliable Wikilink
+  path repairs for file and directory moves, preserving aliases, fragments
+  and other text. Repairs check each note's version and save its original
+  bytes. Counts cover the visible scope, and post-move failures require
+  inspecting the current state without retrying the move. Default file
+  requests and receipts keep their existing shape.
+- Embedding hosts can isolate extra directories with
+  `sandbox.withLinkMaintenanceOnly(paths, onIncomplete)` while allowing
+  separate maintenance of explicit links to visible targets. Existing
+  protections remain in force. A host using `withMutation` must explicitly
+  supply `allowLinkUpdate(path)` before enabling link repairs.
+
 - `search_query` and `search_query_text` accept `invalidDocuments: "report"`
   to skip whole notes with invalid frontmatter or unsupported YAML. The
   response adds completeness, evaluated and skipped counts, and up to 20

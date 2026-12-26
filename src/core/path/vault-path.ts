@@ -126,6 +126,16 @@ export function parseVaultRelativePath(
   return input as VaultRelativePath;
 }
 
+/** Resolve the lexical move target before applying a host's namespace policy. */
+export function parseVaultMoveDestination(source: VaultRelativePath, destination: string): VaultRelativePath {
+  const trimmed = destination.trim();
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-z]:/iu.test(trimmed)) {
+    parseVaultRelativePath(trimmed);
+  }
+  const normalized = trimmed.replace(/\\/gu, "/").replace(/\/+/gu, "/");
+  return parseVaultRelativePath(!normalized || normalized.endsWith("/") ? normalized + source.split("/").at(-1)! : normalized);
+}
+
 export interface ResolveVaultPathOptions extends ParseVaultPathOptions {
   readonly mustExist?: boolean;
   /** Refuse case/Unicode aliases when a mutation could create a Sync conflict. */
@@ -135,6 +145,18 @@ export interface ResolveVaultPathOptions extends ParseVaultPathOptions {
 export interface ResolvedVaultPath {
   readonly absolutePath: string;
   readonly relativePath: VaultRelativePath;
+}
+
+interface MaintenanceScope {
+  readonly sandbox: VaultPathSandbox;
+  readonly directories: readonly VaultRelativePath[];
+  readonly onIncomplete: () => void;
+}
+// Only a trusted host can create a restricted view from an existing sandbox.
+// No tool path, credential or optional flag can relax its original exclusions.
+const maintenance = new WeakMap<VaultPathSandbox, MaintenanceScope>();
+export function linkMaintenanceScope(view: VaultPathSandbox): MaintenanceScope | undefined {
+  return maintenance.get(view);
 }
 
 /**
@@ -183,6 +205,23 @@ export class VaultPathSandbox {
     return this.#root;
   }
 
+  /** Hide additional source directories from this view. After a confirmed
+   * linked move, the server may repair explicit references there, without
+   * including their existence, updates or failures in the caller's receipt. */
+  withLinkMaintenanceOnly(paths: readonly string[], onIncomplete: () => void): VaultPathSandbox {
+    if (maintenance.has(this) || paths.length === 0 || paths.length > 32) {
+      throw new Error("Configure one set of 1 to 32 link maintenance directories");
+    }
+    const directories = paths.map(path => this.parse(path));
+    const keys = directories.map(path => path.normalize("NFC").toLowerCase());
+    if (keys.some((key, i) => keys.some((other, j) => i !== j && (key === other || key.startsWith(other + "/"))))) {
+      throw new Error("Link maintenance directories must be disjoint");
+    }
+    const view = new VaultPathSandbox(this.#root, [...this.#protectedPaths, ...keys], this.#rootIdentity);
+    maintenance.set(view, { sandbox: this, directories, onIncomplete });
+    return view;
+  }
+
   /** The one lexical policy used by direct access, discovery and mutations. */
   parse(input: string, options: ParseVaultPathOptions = {}): VaultRelativePath {
     const parsed = parseVaultRelativePath(input, options);
@@ -203,6 +242,15 @@ export class VaultPathSandbox {
     }
   }
 
+  /** A rename would also move the namespace of a protected descendant,
+   * even when that descendant does not yet exist on disk. */
+  assertMovableTree(input: VaultRelativePath): void {
+    const prefix = this.parse(input).normalize("NFC").toLowerCase() + "/";
+    if (this.#protectedPaths.some(entry => entry.startsWith(prefix))) {
+      throw new VaultPathError("protected_path", input, "Directory overlaps a protected Vault path");
+    }
+  }
+
   async resolve(
     input: string,
     options: ResolveVaultPathOptions = {},
@@ -214,12 +262,7 @@ export class VaultPathSandbox {
   /** Local REST destination normalization, without ever normalizing away an
    * absolute path or a parent traversal. Source paths remain strict. */
   parseMoveDestination(source: VaultRelativePath, destination: string): VaultRelativePath {
-    const trimmed = destination.trim();
-    if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-z]:/iu.test(trimmed)) {
-      this.parse(trimmed); // The same lexical chokepoint produces the rejection.
-    }
-    const normalized = trimmed.replace(/\\/gu, "/").replace(/\/+/gu, "/");
-    return this.parse(!normalized || normalized.endsWith("/") ? normalized + source.split("/").at(-1)! : normalized);
+    return this.parse(parseVaultMoveDestination(source, destination));
   }
 
   /** Internal trash is a privileged namespace, never a tool-supplied

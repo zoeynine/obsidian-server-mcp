@@ -15,6 +15,7 @@ import { assertVersionMatch, assertVersionPrecondition, computeContentVersion, g
 import { nativeMutationIO, type MutationIO } from "./mutation-io.js";
 import { VaultBackups } from "../version/vault-backups.js";
 import { withPathLock } from "./path-lock.js";
+import { DirectoryMoves } from "./directory-moves.js";
 import { checkDirectories, ensureParentDirectories, hasCode, sameIdentity, sameSnapshot } from "./filesystem-checks.js";
 import { changed, VaultMutationError } from "./mutation-errors.js";
 import { assertTextReplacementInput, prepareTextReplacement } from "./prepare-text-replacement.js";
@@ -72,16 +73,67 @@ function onlyInserted(before: string, after: string): boolean {
  * namespace. Node path-based calls are not a cross-process directory lock/CAS.
  */
 export class VaultMutationStore {
+  // Different grants (and even different sandboxes) can use the same root.
+  // Invalidate observed descendants without keeping closed connections alive.
+  static readonly #connections = new Set<WeakRef<VaultMutationStore>>();
+  static readonly #removed = new FinalizationRegistry<WeakRef<VaultMutationStore>>(ref => {
+    VaultMutationStore.#connections.delete(ref);
+  });
   readonly #sandbox: VaultPathSandbox;
   readonly #io: MutationIO;
   readonly #maxBytes: number;
-  readonly #reads = new Map<VaultRelativePath, ContentVersion>();
+  readonly #reads = new Map<VaultRelativePath, ContentVersion | null>();
   readonly #backups?: VaultBackups;
+  #directoryMoves?: DirectoryMoves;
   private constructor(sandbox: VaultPathSandbox, options: VaultMutationOptions, backups?: VaultBackups) {
     this.#sandbox = sandbox;
     this.#io = options.io ?? nativeMutationIO;
     this.#maxBytes = options.maxBytes ?? DEFAULT_MAX_VAULT_DOCUMENT_BYTES;
-    if (backups) this.#backups = backups;
+    if (backups) {
+      this.#backups = backups;
+      const ref = new WeakRef(this);
+      VaultMutationStore.#connections.add(ref);
+      VaultMutationStore.#removed.register(this, ref);
+    }
+  }
+  /** Keep the returned session for one connection. Managed stores are
+   * already per grant, while legacy hosts can share a file store. */
+  directoryMovesForConnection(): DirectoryMoves {
+    if (this.#directoryMoves) return this.#directoryMoves;
+    const moves = new DirectoryMoves(this.#sandbox, this.#io, {
+      invalidate: paths => this.#invalidateTrees(paths),
+      maxBytes: this.#maxBytes,
+      sourceCondition: (path, precondition) => {
+        const condition = this.#review(path, precondition);
+        if (this.managed && !condition) {
+          throw new VaultMutationError("if_match_required", "Read the source again before moving it", { path });
+        }
+        return condition;
+      },
+      // Mechanical edits use full server-side versions and backups in both
+      // profiles. They must never count as a complete read by the caller.
+      writer: sandbox => {
+        const writer = new VaultMutationStore(sandbox, { io: this.#io, maxBytes: this.#maxBytes },
+          new VaultBackups(sandbox));
+        return async edit => { await writer.write(edit.destination, edit.content, { ifMatch: edit.version }); };
+      },
+    });
+    if (this.managed) this.#directoryMoves = moves;
+    return moves;
+  }
+  #invalidateTrees(paths: readonly string[]): void {
+    const roots = new Set(paths.map(path => path.normalize("NFC").toLowerCase()));
+    for (const ref of VaultMutationStore.#connections) {
+      const store = ref.deref();
+      if (!store || store.#sandbox.root !== this.#sandbox.root) continue;
+      for (const path of store.#reads.keys()) {
+        const key = path.normalize("NFC").toLowerCase();
+        // A stale draft must not silently re-create its former directory.
+        for (let prefix = key; prefix; prefix = prefix.slice(0, Math.max(0, prefix.lastIndexOf("/")))) {
+          if (roots.has(prefix)) { store.#reads.set(path, null); break; }
+        }
+      }
+    }
   }
   static async create(sandbox: VaultPathSandbox, options: VaultMutationOptions = {}): Promise<VaultMutationStore> {
     const maxBytes = options.maxBytes ?? DEFAULT_MAX_VAULT_DOCUMENT_BYTES;
@@ -118,6 +170,7 @@ export class VaultMutationStore {
   #review(path: VaultRelativePath, explicit?: VersionPrecondition): VersionPrecondition | undefined {
     if (explicit) return explicit;
     const value = this.#reads.get(path);
+    if (value === null) throw changed(path);
     return value ? { kind: "version", value } : undefined;
   }
 

@@ -492,3 +492,54 @@ test("an explicitly shared managed store preserves one connection's reads across
   await call(standard, "vault_read", { path: "moved.md" });
   noVersions(await call(text, "vault_delete", { path: "moved.md" }));
 });
+
+test("directory preview and confirmation share only one grant across standard and Text requests", async t => {
+  const f = await fixture(t), shared = f.store.forConnection();
+  const first = await f.open("standard", shared), other = await f.open("text");
+  const source = "room/notes", target = "room/archive";
+  const paths = { path: source, destination: target };
+  await mkdir(path.join(f.vault, source), { recursive: true });
+  await writeFile(path.join(f.vault, source, "note.md"), "unchanged");
+  const tool = (await first.client.listTools()).tools.find(item => item.name === "vault_move")!;
+  assert.deepEqual(Object.keys(tool.inputSchema.properties!).sort(),
+    ["allowOverwrite", "confirmationToken", "destination", "directory", "path", "updateLinks"]);
+  const move = (endpoint: Endpoint, options: Data) =>
+    endpoint.client.callTool({ name: "vault_move", arguments: { ...paths, ...options } });
+  conflict(await move(first, {}), "vault_mutation.if_match_required");
+  const preview = await call(first, "vault_move", { ...paths, directory: "preview" });
+  assert.equal(preview["message"], "PREVIEW");
+  assert.equal(preview["files"], 1);
+  noVersions(preview);
+  const confirmationToken = preview["confirmationToken"];
+  assert.equal(typeof confirmationToken, "string");
+  const confirmation = { directory: "confirm", confirmationToken };
+  for (const bad of [{ confirmationToken }, { directory: "preview", confirmationToken }, { directory: "confirm" },
+    { ...confirmation, allowOverwrite: true }, { directory: "preview", ifMatch: computeContentVersion("unchanged") },
+    { ...confirmation, ifMatchGuard: "a".repeat(16) }]) assert.equal((await move(first, bad)).isError, true);
+  conflict(await move(other, confirmation), "vault_mutation.preview_required");
+  const second = await f.open("text", shared);
+  const receipt = await call(second, "vault_move", { ...paths, ...confirmation });
+  assert.deepEqual(receipt, { message: "OK", oldPath: source, newPath: target, files: 1, subdirectories: 0,
+    sizeBytes: 9, linksRewritten: false });
+  conflict(await move(first, confirmation), "vault_mutation.preview_required");
+  const reversed = { path: target, destination: source };
+  const reverse = await call(second, "vault_move", { ...reversed, directory: "preview" });
+  await writeFile(path.join(f.vault, target, "note.md"), "different");
+  const stale = readToolError(await move(first, { ...reversed, directory: "confirm", confirmationToken: reverse["confirmationToken"] }));
+  assert.equal(stale.code, "vault_mutation.target_changed");
+  assert.match(stale.message, /preview/i);
+  assert.equal(await readFile(path.join(f.vault, target, "note.md"), "utf8"), "different");
+});
+
+test("legacy servers isolate directory previews while retaining the file-only default", async t => {
+  const f = await fixture(t), options = { versionMode: "legacy" } as const;
+  const first = await f.open("text", f.store, options), other = await f.open("text", f.store, options);
+  const args = { path: "old", destination: "new" };
+  await mkdir(path.join(f.vault, "old"));
+  const move = (endpoint: Endpoint, params: Data) => endpoint.client.callTool({ name: "vault_move", arguments: params });
+  conflict(await move(first, args), "vault_mutation.unsafe_target");
+  const preview = await call(first, "vault_move", { ...args, directory: "preview" });
+  const confirm = { ...args, directory: "confirm", confirmationToken: preview["confirmationToken"] };
+  conflict(await move(other, confirm), "vault_mutation.preview_required");
+  assert.equal((await call(first, "vault_move", confirm))["message"], "OK");
+});
