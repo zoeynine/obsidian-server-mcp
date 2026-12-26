@@ -167,4 +167,5 @@ export { MAX_SEARCH_QUERY_OUTPUT_BYTES } from "./search/query-limits.js";
 export * from "./reference/types.js";
 export { queryReferences } from "./reference/query-references.js";
 export { queryOutgoingReferences, type OutgoingQueryInput, type OutgoingQueryResult } from "./reference/outgoing.js";
+export { queryUnresolvedReferences, type UnresolvedQueryInput, type UnresolvedQueryResult } from "./reference/unresolved.js";
 export { readLinkedVaultNote, type ReadVaultLinkOptions } from "./reference/read-linked-vault-note.js";

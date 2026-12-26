@@ -43,9 +43,10 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
     "Set `scope` to limit the scan. A path or glob condition only filters matches and does not reduce scanned files. Scan and result limits fail explicitly without partial success. Search does not establish a complete read for later replacement, move or deletion.",
     "The default stops on invalid frontmatter. Explicit `invalidDocuments: \"report\"` skips only notes with `invalid_frontmatter` or `unsupported_yaml` and adds a completeness report. Check evaluated and skipped counts before interpreting empty results. Request tool topic `search_query` for fields and examples. Guides `tags` and `references` explain their coverage.",
   ]),
-  guide("references", "Finding references to a target", [
+  guide("references", "Finding incoming, outgoing and unresolved links", [
+    "To check a directory for missing Wikilink files where enabled, pass `direction: \"unresolved\"` with `scope`. Only source notes in that scope are read. This direction defaults to a recursive root inventory of visible filenames. Review the `unresolved` groups and the separate `uncertain` counts.",
     "Where enabled, use `direction: \"outgoing\"` with `source.path` to extract links from one note. To follow one supported Wikilink, pass its `raw` as `link` to `vault_read` with the source path as `sourcePath`.",
-    "Use `reference_query` for a file, heading or block target. `scope` chooses source Markdown bodies. `resolutionScope` chooses the filename inventory and defaults to `scope`. A recursive root inventory is needed to establish global uniqueness for a bare filename.",
+    "For incoming references to a file, heading or block target, omit `direction`. `scope` chooses source Markdown bodies. `resolutionScope` chooses the filename inventory and defaults to `scope`. A recursive root inventory is needed to establish global uniqueness for a bare filename.",
     "Inspect confirmed `matches` separately from `uncertain` occurrences. Uncertain links may concern another target. Incoming references outside the declared source scope remain unknown, and the result is not an atomic Vault snapshot. The query does not repair links or record a complete read.",
     "Request the tool topic for target syntax and examples, then use `vault_read` to inspect a selected source.",
   ]),
@@ -129,13 +130,17 @@ export const MANAGED_HELP_TOPICS: readonly ManagedHelpTopic[] = [
     "Scan limits and `maxTags` fail explicitly without partial success. Inline recognition can differ from Obsidian Desktop. Use `search_query` to find matching notes.",
     scanFrontmatter,
   ], [{}]),
-  tool("reference_query", "Find scoped references to a target", [
+  tool("reference_query", "Find incoming, outgoing and unresolved links", [
+    "Where enabled, use `direction: \"unresolved\"` with an explicit `scope` and omit `source` and `target`. Only Markdown sources in that scope are read. Use `{directory:\"\",recursive:true}` for all sources. This direction defaults `resolutionScope` to all visible filenames including attachments.",
+    "Each `unresolved` group has a normalized `target`, `kind` (path or basename), `count` and `sources` with path, one-based line and UTF-16 column, and embed flag. `total` counts missing occurrences. `uncertain` counts ambiguous, unknown and unsupported cases separately. Narrow inventories, extra host protections and symlinks can leave missing short names unknown.",
+    "Check file existence only for Wikilinks and embeds. Display labels do not change targets. Headings, blocks, CommonMark links, frontmatter, comments and code examples are outside this check. `maxResults` limits missing occurrences before grouping (default 1,000, maximum 10,000). `maxOutputBytes` limits the full result including versions (default 1 MiB, maximum 4 MiB).",
     "For outgoing mentions, where enabled, supply `direction: \"outgoing\"` and `source.path`. The `links` list preserves raw text and positions, including repeats. Only the source is read. Destinations are unverified. Pass one supported Wikilink's `raw` as `link` to `vault_read`, with `source.path` as `sourcePath`.",
     "For incoming links omit `direction` and `source`. Supply source `scope` and a `target` with `path` plus an optional exact heading array or block ID. Do not combine heading and block. `resolutionScope` defaults to `scope` and controls the filename inventory used to resolve links.",
     "Results separate confirmed `matches` from `uncertain` occurrences. Each occurrence includes source path, original `raw` text and UTF-16 offsets, with one-based line and column. Coverage is limited to the declared scopes and supported syntax. Outside-scope incoming links remain unknown. A query does not record complete reads or change links.",
     "Limits fail explicitly without partial success. Inspect a source with `vault_read` before editing. " + versions,
   ], [{ scope: { directory: "projects", recursive: true }, target: { path: "notes/example.md" }, resolutionScope: { directory: "", recursive: true } },
-    { direction: "outgoing", source: { path: "projects/Plan.md" } }]),
+    { direction: "outgoing", source: { path: "projects/Plan.md" } },
+    { direction: "unresolved", scope: { directory: "projects", recursive: true } }]),
   tool("vault_write", "Create or replace a text file", [
     "Supply literal UTF-8 `content`. Missing parent directories are created. Creating a new file needs no prior read. " + completeRead,
     "The server checks the remembered read before replacing an existing file and retains its previous bytes for 30 days. On conflict, reread and reconcile. The receipt includes `created`, `beforeSizeBytes` and saved `sizeBytes`. " + versions,

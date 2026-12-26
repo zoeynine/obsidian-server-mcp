@@ -517,7 +517,26 @@ Related guides: `binary`, `paths`. Related tools: `vault_list`, `vault_read`,
 <!-- /obsidian-help -->
 
 <!-- obsidian-help:reference_query -->
-## reference_query — Find bounded references to a file or anchor
+## reference_query — Find incoming, outgoing and unresolved links
+
+To find missing Wikilink files where enabled, pass
+`{"direction":"unresolved","scope":{"directory":"projects","recursive":true}}`.
+Omit `source` and `target`. Only Markdown bodies in the required `scope` are
+read. Use `{"directory":"","recursive":true}` for all sources. In this direction
+`resolutionScope` defaults to the recursive root so cross-directory references
+can resolve against visible filenames, including attachments.
+
+`total` counts missing occurrences. Each `unresolved` group gives a normalized
+`target`, `kind` (`path` or `basename`), `count` and `sources` with path,
+one-based line and UTF-16 column, embed flag, version and versionGuard.
+The check handles `[[file|label]]` and `![[file#Heading]]` at file level.
+It skips CommonMark links and does not validate headings or blocks.
+`uncertain` counts ambiguous, unknown and unsupported occurrences without
+listing them. Short names need a recursive root inventory. An absent short
+name stays unknown with extra host protections or symlinks. Out-of-scope
+targets, protected paths and symlinks cannot establish a missing file.
+`maxResults` limits missing occurrences before grouping. The entire response,
+including versions, must fit `maxOutputBytes`.
 
 For outgoing links, where enabled, pass
 `{"direction":"outgoing","source":{"path":"notes/A.md"}}`.
@@ -576,7 +595,8 @@ and PDF extraction are unsupported.
 Optional positive integer limits have these defaults/hard maxima:
 `maxEntries` 20,000/200,000; `maxFiles` 2,000/10,000 inventoried files;
 `maxFileBytes` 1/4 MiB; `maxTotalBytes` 8/32 MiB; `maxResults` 1,000/10,000
-combined matches and uncertainties; `maxOutputBytes` 1/4 MiB. Source reads and
+combined matches and uncertainties for incoming queries or missing occurrences
+for unresolved queries; `maxOutputBytes` 1/4 MiB. Source reads and
 the target's final recheck share the total-byte budget. Parsing also has worker,
 time and structural limits.
 

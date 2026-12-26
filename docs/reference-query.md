@@ -1,14 +1,15 @@
 # Bounded filesystem references
 
-`reference_query` finds
-references to one exact file, heading or block, without modifying files or
-maintaining a persistent graph. It is not Obsidian Desktop's link resolver.
+`reference_query` extracts outgoing mentions, finds references to one exact
+file, heading or block, and checks scoped Wikilinks for missing files.
+Queries read files and build bounded inventories on demand. No persistent
+graph or Desktop process is required.
 The executable entry/help examples live in README's `references` topic.
 
 ## Outgoing mentions and direct reads
 
 The stock server supports the following round trip. Embedding hosts enable
-the same behavior with [the two reader dependencies](../README.md#link-aware-hosts).
+the same behavior with [the host dependencies](../README.md#link-aware-hosts).
 
 1. Call `reference_query` with
    `{"direction":"outgoing","source":{"path":"notes/A.md"}}`.
@@ -30,9 +31,9 @@ are unverified, including missing targets and attachments. External URLs and
 excluded body regions are skipped. Use only `maxFileBytes`, `maxResults` and
 `maxOutputBytes` for outgoing calls. Overflow fails the whole query.
 
-Both directions hide source versions by default in managed mode. Use
+All directions hide source versions by default in managed mode. Use
 `includeVersion: true` for the whole source version and guard, or use legacy
-mode with its explicit versions. Neither direction records a complete read.
+mode with its explicit versions. Reference queries do not record a complete read.
 
 Direct reads take a single Markdown-note Wikilink (an embed prefix is allowed).
 Use `link` in place of `path`, target and line arguments. An anchor may take
@@ -50,6 +51,70 @@ needs a bounded recursive inventory of visible Markdown names (20,000 entries,
 Use a full path to avoid this scan or resolve a collision. Markdown-style URLs,
 attachment embeds and parent-relative paths found in a note may still appear
 in reference queries. They are outside the direct Wikilink read contract.
+
+## Unresolved Wikilink files
+
+Use `direction: "unresolved"` with an explicit source `scope` to check Markdown
+notes in a directory, including its descendants when `recursive` is true.
+
+```json
+{
+  "direction":"unresolved",
+  "scope":{"directory":"projects","recursive":true}
+}
+```
+
+A whole-Vault check explicitly uses `scope: {directory:"",recursive:true}`.
+This direction requires `scope` and rejects `target` and `source`.
+Its optional `resolutionScope` defaults to `{directory:"",recursive:true}`.
+That inventory includes visible regular files and attachments across the Vault,
+so a valid cross-directory link can resolve while only source-scope Markdown
+bodies are read. A narrower resolution scope keeps out-of-scope paths unknown.
+Covered source inventories are reused, and basename candidates are indexed once.
+Destination note bodies and attachment bytes are not read.
+
+`unresolved` groups confirmed missing targets by normalized `target` and `kind`.
+`kind: "path"` identifies a Vault-relative address, while `kind: "basename"`
+identifies a short filename. Each group has an occurrence `count` and a `sources`
+array of `{path,line,column,embed}` entries. `total` is the sum of occurrence
+counts. Repeated mentions keep separate source entries, including two mentions
+on the same line. Line and UTF-16 column numbers start at 1. Managed mode omits
+source versions by default, while `includeVersion: true` or legacy mode adds
+the whole source's `version` and `versionGuard` to each entry.
+
+`uncertain` contains occurrence counts for `ambiguous`, `unknown` and
+`unsupported` cases. These counts omit destinations, candidate paths and source
+text. Multiple visible filename candidates are ambiguous. Partial inventories
+cannot prove short-name absence. A zero-candidate short name also stays
+unknown if the host protects additional paths or the inventory encountered a
+symlink. A case or Unicode spelling collision, or a dotted name that might
+omit a final `.md`, can prevent a missing-file claim without resolving the
+link. Protected paths and symbolic links stay excluded. Permission and scan
+failures stop the query.
+
+This direction checks the file part of `[[...]]` and `![[...]]` only.
+Supported heading and block fragments are accepted, with existence checked
+only for the containing file. Anchor validation remains available through
+incoming queries and direct reads. CommonMark links are outside this direction.
+Display labels, including escaped pipes, do not affect the target. Frontmatter
+aliases do not expand filename candidates, so `[[Alias]]` is checked as a
+filename. Extension inference, relative addresses and excluded body regions
+follow the syntax rules below. Unsupported syntax contributes to its uncertainty
+count. Code examples, frontmatter, comments, balanced math, HTML and external
+URLs are excluded.
+
+`coverage.complete` describes the completed supported scan within the declared
+scopes, and `atomicSnapshot` remains false. An empty `unresolved` array does not
+validate anchors or remove the reported uncertainties. `maxResults` bounds
+occurrences before grouping, and `maxOutputBytes` bounds the complete result,
+including grouped sources and coverage. The remaining limits and failure
+behavior are shared with incoming queries. Overflow returns an error without
+successful partial results. Files are never changed.
+
+Stock stdio enables this direction. Embedding hosts add `unresolvedQuery`
+alongside `referenceQuery` using `queryUnresolvedReferences` with their existing
+sandbox and safe document reader. It is independent of `outgoingQuery` and
+does not add another MCP tool.
 
 ## Incoming scope and result contract
 
@@ -129,9 +194,10 @@ not link fragments.
 
 The public numeric limits are in `REFERENCE_LIMITS` and the help topic. Entry
 counts include entries encountered during directory enumeration; file counts
-bound inventoried regular files, including attachments. Target reads (including
-the final version recheck) and source reads consume the same total-byte budget.
-Matches and uncertainties consume one shared count/output-byte budget.
+bound inventoried regular files, including attachments. For incoming queries,
+target reads (including the final version recheck) and source reads consume
+the same total-byte budget. Matches and uncertainties consume one shared
+count/output-byte budget.
 
 A call uses one parser worker, with at most four such workers, 128 MiB old heap,
 16 MiB young heap, 4 MiB stack, 10 seconds startup and 2 seconds per parse.
@@ -142,9 +208,9 @@ Filesystem operations are not forcibly interrupted at the deadline.
 
 Errors never return successful partial arrays. Unsafe query paths are rejected;
 unsafe link destinations are marked unsupported without escaping the sandbox.
-Detected directory changes fail the inventory/query, and the target is rechecked
-before returning. Sources retain the exact versions observed during their safe
-reads; a later edit need not invalidate that earlier observation. These checks
+Detected directory changes fail the inventory/query, and an incoming query's
+target is rechecked before returning. Sources retain the exact versions observed
+during safe reads, including when a later edit changes the file. These checks
 do not create a multi-file transaction or prevent a change after verification.
 
 `mdast-util-from-markdown` 2.0.2 is the only new direct dependency. Its positioned

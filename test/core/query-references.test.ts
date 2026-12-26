@@ -4,7 +4,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { queryReferences } from "../../src/core/reference/query-references.js";
 import { ReferenceQueryError, type ReferenceQueryInput } from "../../src/core/reference/types.js";
-import { computeContentVersion, queryOutgoingReferences, readLinkedVaultNote, readVaultDocument,
+import { computeContentVersion, queryOutgoingReferences, queryUnresolvedReferences, readLinkedVaultNote, readVaultDocument,
   VaultDocumentTooLargeError, VaultPathError, VaultPathSandbox, VaultSemanticError } from "../../src/core/index.js";
 import { binaryFixture } from "../helpers/binary-fixture.js";
 import { getVersionGuard } from "../../src/core/version/content-version.js";
@@ -22,6 +22,97 @@ async function fixture(t: TestContext, files: Record<string, string | Buffer>) {
 }
 const code = (wanted: string) => (error: unknown) => error instanceof ReferenceQueryError && error.code === wanted;
 const linkError = (wanted: string) => (error: unknown) => error instanceof VaultSemanticError && error.code === wanted;
+
+test("unresolved groups file targets across source notes using one visible inventory and no destination reads", async t => {
+  const scope = { directory: "refs", recursive: true };
+  const body = [
+    "---", 'example: "[[example]]"', "---",
+    "😀 [[./old/Map|label]] ![[refs/old/Map.md#^item\\|embed]]",
+    "[[docs/Map#Gone]] [[../docs/Map#^absent]] [[#Gone]] [[Map]] ![[image.png|320]]",
+    "[[Missing]] [[/Missing]] [[Duplicate]] ![[assets/lost.png]]",
+    "`[[sample]]` %% [[comment]] %% [link](missing.md) [[https://example.test]]",
+    "```", "[[code]]", "```",
+  ].join("\r\n");
+  const f = await fixture(t, {
+    "refs/a.md": body, "refs/sub/b.md": "[[../old/Map#Heading]] [[Missing.md|second]]",
+    "docs/Map.md": "---\nunclosed", "assets/image.png": Buffer.from([0xff]),
+    "docs/Duplicate.md": "", "other/Duplicate.md": "",
+  });
+  const reads: string[] = [];
+  const result = await queryUnresolvedReferences(f.sandbox, async (p, o) => {
+    reads.push(p); return f.read(p, o);
+  }, { direction: "unresolved", scope, maxFiles: 6 });
+  assert.deepEqual(reads, ["refs/a.md", "refs/sub/b.md"]);
+  assert.deepEqual(result.resolutionScope, root);
+  assert.equal(result.coverage.sourcesScanned, 2);
+  assert.equal(result.coverage.atomicSnapshot, false);
+  assert.deepEqual(result.uncertain, { ambiguous: 1, unknown: 0, unsupported: 0 });
+  assert.equal(result.total, 7);
+  assert.deepEqual(result.unresolved.map(({ kind, target, count }) => [kind, target, count]), [
+    ["path", "refs/old/Map.md", 3], ["basename", "Missing.md", 2], ["path", "Missing.md", 1], ["path", "assets/lost.png", 1],
+  ]);
+  assert.deepEqual(result.unresolved[0]!.sources.map(s => [s.path, s.line, s.column, s.embed]), [
+    ["refs/a.md", 4, 4, false], ["refs/a.md", 4, body.split("\r\n")[3]!.indexOf("!") + 1, true],
+    ["refs/sub/b.md", 1, 1, false],
+  ]);
+  assert.equal(await readFile(path.join(f.vault, "refs/a.md"), "utf8"), body);
+});
+
+test("narrow resolution leaves outside targets and short names unknown, sharing budgets with a separate source scan", async t => {
+  const f = await fixture(t, { "refs/a.md": "[[docs/Gone]] [[elsewhere/Here]] [[Gone]] [[./local]]",
+    "refs/sub/b.md": "[[docs/Other]]", "docs/Here.md": "" });
+  const query = { direction: "unresolved", scope: { directory: "refs", recursive: false },
+    resolutionScope: { directory: "docs", recursive: true } } as const;
+  const result = await queryUnresolvedReferences(f.sandbox, f.read, query);
+  assert.deepEqual(result.unresolved.map(group => group.target), ["docs/Gone.md"]);
+  assert.equal(result.uncertain.unknown, 3);
+  assert.equal(result.coverage.sourcesScanned, 1);
+  await assert.rejects(queryUnresolvedReferences(f.sandbox, f.read, { ...query, maxFiles: 1 }), code("budget_exceeded"));
+});
+
+test("unresolved omits protected or unsupported destinations and never reveals hidden candidates", async t => {
+  const f = await fixture(t, {
+    "public.md": "[[hidden/Secret]] [[Secret]] [[.internal/key]] [[linked/Secret]] [[../escape]] " +
+      "[[docs/Missing#^bad!]] [[docs/Here#page=4]] [[docs/here]] [[docs/Gone|private label]] [[unclosed",
+    "docs/Here.md": "present", "hidden/Secret.md": "[[hidden/other]]", ".internal/key.md": "private text",
+  });
+  const sandbox = f.sandbox.withLinkMaintenanceOnly(["hidden"], () => assert.fail("no maintenance"));
+  const query = { direction: "unresolved", scope: root } as const;
+  const scan = () => queryUnresolvedReferences(sandbox, (p, o) => readVaultDocument(sandbox, p, o), query);
+  assert.equal((await scan()).uncertain.unknown, 2);
+  await symlink(path.join(f.vault, "hidden"), path.join(f.vault, "linked"), "junction");
+  const result = await scan();
+  assert.equal(result.total, 1);
+  assert.equal(result.unresolved[0]!.target, "docs/Gone.md");
+  assert.deepEqual(result.uncertain, { ambiguous: 0, unknown: 2, unsupported: 7 });
+  assert.doesNotMatch(JSON.stringify(result), /hidden|Secret|linked|internal|private|unclosed|escape/u);
+  await writeFile(path.join(f.vault, "hidden/Another.md"), "[[elsewhere/hidden]]");
+  assert.deepEqual(await scan(), result);
+  await writeFile(path.join(f.vault, "public.md"), "[[NotInventoried]]");
+  const linked = await queryUnresolvedReferences(f.sandbox, f.read, {
+    ...query, scope: { directory: "", recursive: false },
+  });
+  assert.equal(linked.total, 0);
+  assert.equal(linked.uncertain.unknown, 1);
+  await assert.rejects(queryUnresolvedReferences(sandbox, f.read, {
+    ...query, scope: { directory: "hidden", recursive: true },
+  }), VaultPathError);
+});
+
+test("unresolved bounds repeated occurrences and the full envelope and rejects a changed namespace", async t => {
+  const f = await fixture(t, { "a.md": "[[旧/路径]] [[旧/路径]]" });
+  const query = { direction: "unresolved", scope: root } as const;
+  const result = await queryUnresolvedReferences(f.sandbox, f.read, query);
+  const bytes = Buffer.byteLength(JSON.stringify(result));
+  for (const budget of [{ maxResults: 1 }, { maxOutputBytes: bytes - 1 }]) {
+    await assert.rejects(queryUnresolvedReferences(f.sandbox, f.read, { ...query, ...budget }), code("budget_exceeded"));
+  }
+  await assert.rejects(queryUnresolvedReferences(f.sandbox, async (p, o) => {
+    const doc = await f.read(p, o);
+    await writeFile(path.join(f.vault, "late.md"), "");
+    return doc;
+  }, query), code("changed_during_query"));
+});
 
 test("outgoing occurrences can be followed and matched back at both original positions", async t => {
   const source = "refs/a.md", target = "docs/旅程.md";

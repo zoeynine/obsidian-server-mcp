@@ -2,11 +2,13 @@ import type { McpServer, CallToolResult } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { REFERENCE_LIMITS, ReferenceQueryError, type ReferenceQueryInput, type ReferenceQueryResult } from "../../core/reference/types.js";
 import type { OutgoingQueryInput, OutgoingQueryResult } from "../../core/reference/outgoing.js";
+import type { UnresolvedQueryInput, UnresolvedQueryResult } from "../../core/reference/unresolved.js";
 import type { ContentVersion } from "../../core/version/content-version.js";
 import { toKnownVaultReadToolErrorPayload } from "./vault-read-errors.js";
 export const REFERENCE_QUERY_TOOL_NAME = "reference_query";
 export type ReferenceQueryUseCase = (input: ReferenceQueryInput) => Promise<ReferenceQueryResult>;
 export type OutgoingQueryUseCase = (input: OutgoingQueryInput) => Promise<OutgoingQueryResult>;
+export type UnresolvedQueryUseCase = (input: UnresolvedQueryInput) => Promise<UnresolvedQueryResult>;
 const scope = z.object({ directory: z.string(), recursive: z.boolean() }).strict();
 const target = z.object({ path: z.string(), heading: z.array(z.string().min(1).max(1024)).min(1).max(32).optional(),
   block: z.string().regex(/^[a-zA-Z0-9-]+$/u).optional() }).strict();
@@ -37,18 +39,26 @@ const advancedInput = input.extend({ includeVersion: z.boolean().optional() })
 const source = z.object({ path: z.string() }).strict();
 const outgoingInput = z.object({ direction: z.literal("outgoing"), source,
   maxFileBytes: limits["maxFileBytes"]!, maxResults: limits["maxResults"]!, maxOutputBytes: limits["maxOutputBytes"]! }).strict();
-const directional = input.partial({ scope: true, target: true })
-  .extend({ direction: z.literal("outgoing").optional(), source: source.optional() });
-const branches = [
-  { required: ["scope", "target"], not: { anyOf: ["direction", "source"].map(key => ({ required: [key] })) } },
-  { required: ["direction", "source"], not: { anyOf: ["scope", "target", "resolutionScope", "maxEntries", "maxFiles", "maxTotalBytes"]
-    .map(key => ({ required: [key] })) } },
-];
-function directionalInput(managed: boolean) {
+const unresolvedInput = input.omit({ target: true }).extend({ direction: z.literal("unresolved") });
+function directionalInput(managed: boolean, outgoing: boolean, unresolved: boolean) {
+  const direction = outgoing && unresolved ? z.enum(["outgoing", "unresolved"]) :
+    outgoing ? z.literal("outgoing") : z.literal("unresolved");
+  const directional = input.partial({ scope: true, target: true })
+    .extend({ direction: direction.optional(), ...(outgoing && { source: source.optional() }) });
+  const forbidden = (...keys: string[]) => ({ not: { anyOf: keys.map(key => ({ required: [key] })) } });
+  const branches = [
+    { required: ["scope", "target"], ...forbidden("direction", "source") },
+    ...(outgoing ? [{ required: ["direction", "source"], properties: { direction: { const: "outgoing" } },
+      ...forbidden("scope", "target", "resolutionScope", "maxEntries", "maxFiles", "maxTotalBytes") }] : []),
+    ...(unresolved ? [{ required: ["direction", "scope"], properties: { direction: { const: "unresolved" } },
+      ...forbidden("target", "source") }] : []),
+  ];
   const schema = managed ? directional.extend({ includeVersion: z.boolean().optional() }) : directional;
   return schema.superRefine((args, context) => {
     const { includeVersion: _includeVersion, ...query } = args as Record<string, unknown>;
-    const parsed = (query["direction"] === "outgoing" ? outgoingInput : input).safeParse(query);
+    const branch = query["direction"] === "outgoing" ? outgoingInput :
+      query["direction"] === "unresolved" ? unresolvedInput : input;
+    const parsed = branch.safeParse(query);
     if (!parsed.success) for (const issue of parsed.error.issues) {
       context.addIssue({ code: "custom", message: issue.message, path: issue.path });
     }
@@ -57,17 +67,33 @@ function directionalInput(managed: boolean) {
 const outgoingOutput = z.object({ direction: z.literal("outgoing"), source: source.extend({ version, versionGuard }),
   links: z.array(occurrence.omit({ source: true, status: true, reason: true, destination: true, candidates: true })) }).strict();
 const compactOutgoingOutput = outgoingOutput.extend({ source });
-const directionalOutput = z.union([output, outgoingOutput]);
-const managedDirectionalOutput = z.union([compactOutput, output, compactOutgoingOutput, outgoingOutput]);
+const location = occurrence.pick({ line: true, column: true, embed: true }).extend({ path: z.string() });
+const missingTarget = z.object({ target: z.string(), kind: z.enum(["path", "basename"]),
+  count: z.number().int().positive(), sources: z.array(location.extend({ version, versionGuard })) }).strict();
+const count = z.number().int().nonnegative();
+const unresolvedOutput = z.object({ direction: z.literal("unresolved"), scope, resolutionScope: scope,
+  coverage: output.shape.coverage.omit({ incomingOutsideScope: true, entriesVisited: true }),
+  total: count, unresolved: z.array(missingTarget),
+  uncertain: z.object({ ambiguous: count, unknown: count, unsupported: count }).strict() }).strict();
+const compactUnresolvedOutput = unresolvedOutput.extend({
+  unresolved: z.array(missingTarget.extend({ sources: z.array(location) })),
+});
 
 export function registerReferenceQuery(server: McpServer, run: ReferenceQueryUseCase, textOnly = false,
-  managed?: { rememberBinary(path: string, version: ContentVersion): void }, outgoing?: OutgoingQueryUseCase): void {
+  managed?: { rememberBinary(path: string, version: ContentVersion): void }, outgoing?: OutgoingQueryUseCase,
+  unresolved?: UnresolvedQueryUseCase): void {
+  const directional = outgoing || unresolved;
+  const outputSchema = directional ? z.union([output, ...(managed ? [compactOutput] : []),
+    ...(outgoing ? managed ? [outgoingOutput, compactOutgoingOutput] : [outgoingOutput] : []),
+    ...(unresolved ? managed ? [unresolvedOutput, compactUnresolvedOutput] : [unresolvedOutput] : []),
+  ]) : managed ? managedOutput : output;
   server.registerTool(REFERENCE_QUERY_TOOL_NAME, {
     description: "Find references to a file/heading/block within explicit source and resolution scopes. Read-only; returns matches plus uncertainties" +
       (managed ? "" : " and exact source versions") + ". Outside-scope incoming links remain unknown. See help topic references." +
-      (outgoing ? ' Supply direction "outgoing" and source.path to list links mentioned in one file. Destinations are not checked.' : ""),
-    inputSchema: outgoing ? directionalInput(Boolean(managed)) : managed ? advancedInput : input,
-    ...(textOnly ? {} : { outputSchema: outgoing ? managed ? managedDirectionalOutput : directionalOutput : managed ? managedOutput : output }),
+      (outgoing ? ' Supply direction "outgoing" and source.path to list links mentioned in one file. Destinations are not checked.' : "") +
+      (unresolved ? ' Use direction "unresolved" with scope alone to find missing Wikilink files by target, count and source line. Resolution defaults to all visible filenames. Anchors are not checked.' : ""),
+    inputSchema: directional ? directionalInput(Boolean(managed), Boolean(outgoing), Boolean(unresolved)) : managed ? advancedInput : input,
+    ...(textOnly ? {} : { outputSchema }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (args: unknown): Promise<CallToolResult> => {
     try {
@@ -75,6 +101,16 @@ export function registerReferenceQuery(server: McpServer, run: ReferenceQueryUse
       if (outgoing && query["direction"] === "outgoing") {
         const result = outgoingOutput.parse(await outgoing(query as unknown as OutgoingQueryInput));
         const presented = managed && !includeVersion ? { ...result, source: { path: result.source.path } } : result;
+        return textOnly ? { content: [{ type: "text", text: JSON.stringify(presented) }] }
+          : { content: [], structuredContent: presented };
+      }
+      if (unresolved && query["direction"] === "unresolved") {
+        const result = unresolvedOutput.parse(await unresolved(query as unknown as UnresolvedQueryInput));
+        const presented = managed && !includeVersion ? {
+          ...result, unresolved: result.unresolved.map(group => ({
+            ...group, sources: group.sources.map(({ version, versionGuard, ...location }) => location),
+          })),
+        } : result;
         return textOnly ? { content: [{ type: "text", text: JSON.stringify(presented) }] }
           : { content: [], structuredContent: presented };
       }

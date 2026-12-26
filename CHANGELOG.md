@@ -4,6 +4,13 @@
 
 ### Added
 
+- `reference_query` accepts `direction: "unresolved"` with an explicit source
+  scope to check Wikilinks and embeds for missing files. Results group targets
+  with occurrence counts and source file, line and column. The default filename
+  inventory spans the visible Vault while source reads stay scoped. Ambiguous,
+  unknown and unsupported links have separate counts, and headings and blocks
+  remain outside this file check. Stdio enables the direction, and embedding
+  hosts opt in through `unresolvedQuery` alongside `referenceQuery`.
 - `vault_move` can rename or move an entire directory with a bounded
   preview, a connection-specific confirmation and an atomic no-replace
   rename. Optional `updateLinks: true` previews and confirms reliable Wikilink

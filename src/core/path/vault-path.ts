@@ -205,6 +205,11 @@ export class VaultPathSandbox {
     return this.#root;
   }
 
+  /** A missing basename cannot prove absence across host-isolated namespaces. */
+  get hasProtectedPaths(): boolean {
+    return this.#protectedPaths.length > 0;
+  }
+
   /** Hide additional source directories from this view. After a confirmed
    * linked move, the server may repair explicit references there, without
    * including their existence, updates or failures in the caller's receipt. */

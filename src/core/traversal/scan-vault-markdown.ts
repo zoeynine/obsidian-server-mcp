@@ -181,7 +181,9 @@ export async function collectVaultCandidates(
   sandbox: VaultPathSandbox,
   limits: VaultMarkdownScanLimits,
   errors: VaultMarkdownScanErrorFactory,
-  scope: { directory: string; recursive: boolean; includeAttachments: boolean } =
+  scope: { directory: string; recursive: boolean; includeAttachments: boolean;
+    /** Visible entries that cannot be used as file targets. Protected names never reach this callback. */
+    onNonFile?: (path: VaultRelativePath, kind: Exclude<TraversalEntryKind, "file">) => void } =
     { directory: "", recursive: true, includeAttachments: false },
 ): Promise<{
   readonly candidates: readonly ScanCandidate[];
@@ -215,6 +217,7 @@ export async function collectVaultCandidates(
     const childDirectories: VaultRelativePath[] = [];
 
     for (const entry of entries) {
+      if (entry.kind !== "file") scope.onNonFile?.(entry.path, entry.kind);
       if (entry.kind === "directory") {
         if (scope.recursive) childDirectories.push(entry.path);
       } else if (entry.kind === "symlink") {

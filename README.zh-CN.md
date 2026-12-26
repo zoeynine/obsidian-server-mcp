@@ -27,7 +27,7 @@
 - 创建、覆盖、追加与结构化 patch Markdown；
 - 对已有文本文件做整文件范围内、唯一命中的精确字符串替换；
 - 使用 JsonLogic 搜索 Markdown / path / tags / frontmatter / stat，可通过可选 `scope` 限定目录并选择是否递归；
-- 从一篇笔记提取正向链接，沿双链读取 Markdown 笔记、heading 或 block，反查引用并区分 confirmed / uncertain；
+- 从一篇笔记提取正向链接，沿双链读取 Markdown 笔记、heading 或 block，反查引用，以及按目录检查指向缺失文件的双链；
 - 列出 tags；
 - 读取图片预览与非 PDF 附件；
 - 移动和删除文件，预览并确认整目录移动或改名；
@@ -92,14 +92,31 @@ reference_query({"scope":{"directory":"notes","recursive":true},"target":{"path"
 原有反查的 `scope` 和 `target` 调用保持兼容，只把 `matches` 当作已确认引用，
 `uncertain` 可能含与目标无关的项目。按行号可以回到每次提及时的语境。
 
+检查指定目录递归范围内的失效双链，用显式的来源 `scope`，无需指定目标。
+全库检查也要显式选择根目录。
+
+```text
+reference_query({"direction":"unresolved","scope":{"directory":"projects","recursive":true}})
+reference_query({"direction":"unresolved","scope":{"directory":"","recursive":true}})
+```
+
+默认用全库可见文件名清单核对目标，只读来源范围内的 Markdown 正文，
+不会把指向其他目录的有效链接报为缺失。`unresolved` 按正规化目标分组，
+每组含 `count` 和来源 `sources`，可定位文件、行、列和嵌入标记。
+`total` 是缺失链接的出现次数。重名、目标清单范围外和不支持的链接只计入
+`uncertain` 的分类数量，受限视图无法确认的短名保留为未知。
+这一方向只核对文件，标题和块是否存在仍需另查。显示别名不改变目标，
+frontmatter 别名不参与文件名解析，代码示例等排除区域不参与检查。
+可用 `resolutionScope` 缩小目标文件名清单，预算和覆盖详见[引用契约](docs/reference-query.md#unresolved-wikilink-files)。
+
 `link` 与 `path` 二选一。相对链接 `[[./B]]` 和同篇链接 `[[#Decision]]` 需要显式的
 `sourcePath`。链接入口支持显示名、标题层级和块，不与 `target` 或行号参数混用。
 短文件名需要完整的可见文件名清单，重名、清单不完整或锚点失败都会报错。
 只有返回目标全文才登记最终路径和版本，提取链接和局部读取不登记。
 
-stdio 已启用这两项能力。嵌入式宿主在现有安全读取器上接入 `readLink`，
-并在 `referenceQuery` 旁接入 `outgoingQuery`。两种显示方式共用相同接线，
-工具数量仍为 15 个，详见 [宿主接线示例](README.md#link-aware-hosts)。
+stdio 已启用链接读取、正向查询和失效检查。嵌入式宿主在现有安全读取器上接入
+`readLink`，并在 `referenceQuery` 旁独立接入 `outgoingQuery` 和 `unresolvedQuery`。
+两种显示方式共用相同接线，工具数量仍为 15 个，详见[宿主接线示例](README.md#link-aware-hosts)。
 
 ## 快速开始
 

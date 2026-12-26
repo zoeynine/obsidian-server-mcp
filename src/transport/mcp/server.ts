@@ -30,7 +30,8 @@ import type { VaultMutationResult, VaultMutationStore } from "../../core/mutatio
 import { parseContentVersion } from "../../core/version/content-version.js";
 import { MAX_TEXT_REPLACEMENT_INPUT_BYTES } from "../../core/mutation/prepare-text-replacement.js";
 import { mapObsidianHelpError, readObsidianHelp } from "./obsidian-help.js";
-import { REFERENCE_QUERY_TOOL_NAME, registerReferenceQuery, type ReferenceQueryUseCase, type OutgoingQueryUseCase } from "./reference-query.js";
+import { REFERENCE_QUERY_TOOL_NAME, registerReferenceQuery, type ReferenceQueryUseCase,
+  type OutgoingQueryUseCase, type UnresolvedQueryUseCase } from "./reference-query.js";
 
 export const MCP_SERVER_NAME = "obsidian-server-mcp";
 export const MCP_SERVER_VERSION = "0.2.0";
@@ -115,6 +116,7 @@ export interface VaultMcpServerDependencies {
   readonly tagList: TagListUseCase;
   readonly referenceQuery?: ReferenceQueryUseCase;
   readonly outgoingQuery?: OutgoingQueryUseCase;
+  readonly unresolvedQuery?: UnresolvedQueryUseCase;
   /** Mutations use the shared core store and deployment filesystem permissions. */
   readonly mutations?: VaultMutationStore;
   readonly readBinary?: VaultBinaryReadUseCase;
@@ -191,7 +193,8 @@ export function createVaultMcpServer(dependencies: VaultMcpServerDependencies, o
   const guideTitles = extensions?.guideTitles ?? {};
   const helpOptions = { toolNames: helpToolNames, textProfile, legacyTextRead: options.enableTextRead === true, managed, guideTitles };
   if (dependencies.referenceQuery) {
-    registerReferenceQuery(server, dependencies.referenceQuery, textProfile, tracking, dependencies.outgoingQuery);
+    registerReferenceQuery(server, dependencies.referenceQuery, textProfile, tracking,
+      dependencies.outgoingQuery, dependencies.unresolvedQuery);
     helpToolNames.push(REFERENCE_QUERY_TOOL_NAME);
   }
   function register<I extends z.ZodRawShape>(name: string, description: string, input: z.ZodObject<I>, output: z.ZodType,

@@ -146,7 +146,7 @@ filesystem paths or stacks.
 | `vault_read_binary` | Image preview, signed download link or explicit bytes for non-PDF attachments; PDF is unsupported; see `obsidian_help` topic `binary` |
 | `vault_get_document_map` | Nested heading addresses, block IDs and frontmatter keys, including duplicate disambiguators |
 | `search_query` | JsonLogic over note text, paths and properties, retaining truthy values in `{results}` with an optional invalid-document report |
-| `reference_query` | Extract one note's outgoing links, or find incoming references to a file/heading/block within explicit scopes |
+| `reference_query` | Extract outgoing links, find incoming references to a file/heading/block, or check scoped Wikilinks for missing files |
 | `tag_list` | Direct tags and nested parents with per-file counts |
 | `vault_write` | Create a file or replace an existing file after a complete read |
 | `vault_append` | Append to the current file, adding a missing LF first |
@@ -194,9 +194,10 @@ fail the whole query. `tag_list` keeps its default failure behavior.
 
 ### Link-aware hosts
 
-The stdio entry enables Wikilink reading and single-note outgoing queries.
-Embedding hosts opt in through dependencies, using their existing sandbox and
-safe document reader. Import the functions and types from the package entry.
+The stdio entry enables Wikilink reading, single-note outgoing queries and
+scoped missing-file checks. Embedding hosts opt in through dependencies,
+using their existing sandbox and safe document reader. Import the functions
+and types from the package entry.
 
 ```ts
 const linkDependencies: VaultMcpServerDependencies = {
@@ -205,15 +206,18 @@ const linkDependencies: VaultMcpServerDependencies = {
     readLinkedVaultNote(sandbox, readDocument, link, options),
   referenceQuery: input => queryReferences(sandbox, readDocument, input),
   outgoingQuery: input => queryOutgoingReferences(sandbox, readDocument, input),
+  unresolvedQuery: input => queryUnresolvedReferences(sandbox, readDocument, input),
 };
 const server = createVaultMcpServer(linkDependencies);
 ```
 
 The same dependencies work with the standard and Text profiles. Omitting
-`readLink` retains path-only reads. Omitting `outgoingQuery` retains the
-original incoming query contract. These capabilities use the existing tools,
-so a full composition still has 15 tools. The [reading](#finding-and-reading-notes)
-and [reference](#finding-references-to-a-target) guides show the calls.
+`readLink` retains path-only reads. `outgoingQuery` and `unresolvedQuery` enable
+their respective directions independently alongside `referenceQuery`.
+Omitting both retains the original incoming query contract. These capabilities
+use the existing tools, so a full composition still has 15 tools.
+The [reading](#finding-and-reading-notes) and
+[reference](#finding-references-to-a-target) guides show the calls.
 
 Hosts using `withMutation` must explicitly provide `allowLinkUpdate(path)`
 for optional move repairs. Without it, `updateLinks: true` is refused.
@@ -430,6 +434,25 @@ destinations and do not establish that an anchor exists. Follow a supported
 Wikilink using its `raw` and the result's `source.path`. Extracting links does
 not register a complete read for managed writes. It does not read neighbors.
 
+To check a directory recursively for Wikilinks to missing files, use an
+explicit source scope. Use the root scope explicitly for a whole-Vault check.
+
+```text
+reference_query({"direction":"unresolved","scope":{"directory":"projects","recursive":true}})
+reference_query({"direction":"unresolved","scope":{"directory":"","recursive":true}})
+```
+
+This direction defaults `resolutionScope` to a recursive inventory of all
+visible filenames, including attachments. It reads only source-scope Markdown
+bodies. `unresolved` groups normalized targets with occurrence `count` and
+`sources` carrying path, line, column and embed flag. `total` counts occurrences.
+Ambiguous names, partial resolution coverage and unsupported links contribute
+only to the `uncertain` counts. Restricted views leave unconfirmed short names
+unknown. Checks cover file existence, including `![[...]]`, with headings and
+blocks left unvalidated. Code examples and other excluded body regions are
+skipped. The [reference contract](docs/reference-query.md#unresolved-wikilink-files)
+defines syntax, alias handling and limits.
+
 Omit `direction` for the existing incoming query. Use `reference_query` when
 spelling alone cannot decide whether a link points to a particular file,
 heading or block. Choose a source `scope` for Markdown
@@ -441,7 +464,7 @@ Treat confirmed `matches` separately from `uncertain` occurrences. Uncertain
 links may be unrelated to the requested target. Completeness describes only the
 declared scopes and supported syntax. Incoming links outside the source scope
 remain unknown. An occurrence's line and column lead back to its original
-context. Incoming coverage reports `atomicSnapshot: false`. Both directions
+context. Incoming coverage reports `atomicSnapshot: false`. All directions
 run on demand without a persisted index. The tool performs no repair or mutation.
 
 Ask for tool topic `reference_query` for target syntax, locators, limits and

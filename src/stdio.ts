@@ -8,6 +8,7 @@ import {
   searchVaultQuery,
   queryReferences,
   queryOutgoingReferences,
+  queryUnresolvedReferences,
   readLinkedVaultNote,
   type ReadVaultDocumentOptions,
 } from "./core/index.js";
@@ -40,6 +41,7 @@ export function vaultDependencies(sandbox: VaultPathSandbox, mutations: VaultMut
     tagList: (options) => listVaultTags(sandbox, readDocument, options),
     referenceQuery: (input) => queryReferences(sandbox, readDocument, input),
     outgoingQuery: (input) => queryOutgoingReferences(sandbox, readDocument, input),
+    unresolvedQuery: (input) => queryUnresolvedReferences(sandbox, readDocument, input),
     mutations,
     readBinary: (inputPath, options) => readVaultBinary(sandbox, inputPath, options),
   };
